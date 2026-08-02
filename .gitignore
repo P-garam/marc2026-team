@@ -1,0 +1,46 @@
+# -- Python --
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# -- Environment / secrets --
+.env
+.env.*
+!.env.example
+
+# -- OS / editor --
+.DS_Store
+.idea/
+.vscode/
+.cursor/
+
+# -- Model weights / large binary artifacts --
+*.pt
+*.pth
+*.onnx
+*.engine
+*.weights
+*.ckpt
+*.safetensors
+
+# -- Datasets / large images / experiment outputs --
+datasets/
+**/datasets/
+data/raw/
+*.mp4
+*.avi
+experiments/logs/
+
+# -- Test caches --
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# -- Python packaging output --
+build/
+dist/
+*.egg-info/
+*.egg

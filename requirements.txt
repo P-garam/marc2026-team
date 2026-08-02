@@ -1,0 +1,4 @@
+# MARC 2026 Stage 1 team dependencies (planned).
+#
+# 실제 모델과 라이브러리 선정 후 버전을 고정할 예정입니다.
+# 현재 단계에서는 의존성을 추가하지 않습니다.

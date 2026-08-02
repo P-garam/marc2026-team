@@ -1,0 +1,24 @@
+# MARC 2026 Stage 1 team agent settings (planned).
+#
+# No real values or hardcoded camera information yet. This file only
+# reserves the section names the team agreed to use; each section will be
+# filled in once the corresponding module is implemented and the team has
+# decided on the actual configuration values.
+
+model:
+  # TODO: model path/type/version to be decided once vision_detector is implemented.
+
+detection:
+  # TODO: detection thresholds (confidence, IoU, etc.) to be decided.
+
+command_parser:
+  # TODO: parsing rules/vocabulary configuration to be decided.
+
+coordinate_transform:
+  # TODO: coordinate transformation parameters to be decided.
+  # Camera extrinsics/ground-height values are NOT to be hardcoded here
+  # until verified against the actual platform (see
+  # agent/coordinate_transformer/camera_pose_provider.py).
+
+logging:
+  # TODO: logging level/format/output destination to be decided.
