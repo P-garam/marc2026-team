@@ -8,7 +8,10 @@ from pathlib import Path
 from time import perf_counter
 from typing import Any, Iterable, Iterator, Mapping, Optional
 
-from .types import Detection, DetectionBatch
+from agent.schemas import DetectionBatch as CommonDetectionBatch
+
+from .types import Detection as VisionDetection
+from .types import DetectionBatch as VisionDetectionBatch
 
 
 DEFAULT_MODEL_PATH = Path("models/yoloe-26n-seg.pt")
@@ -60,7 +63,7 @@ def _label_for(names: Any, index: int) -> str:
 
 
 class YOLOEVisionDetector:
-    """Run YOLOE-26N-Seg and convert results to vision-local contracts.
+    """Run YOLOE-26N-Seg and return the shared Stage 1 contract.
 
     The model is loaded lazily.  A prebuilt model may be injected for unit
     tests, so the adapter can be verified without CUDA or weight files.
@@ -123,7 +126,27 @@ class YOLOEVisionDetector:
         image_path: Path | str,
         source_id: Optional[str] = None,
         timestamp_sec: Optional[float] = None,
-    ) -> DetectionBatch:
+    ) -> CommonDetectionBatch:
+        """Detect objects and expose a common ``DetectionBatch``.
+
+        ``source_id`` is retained at the Vision boundary for compatibility and
+        is mapped to the common ``camera_id`` field by the local adapter.
+        """
+
+        return self.detect_local(
+            image_path=image_path,
+            source_id=source_id,
+            timestamp_sec=timestamp_sec,
+        ).to_common()
+
+    def detect_local(
+        self,
+        image_path: Path | str,
+        source_id: Optional[str] = None,
+        timestamp_sec: Optional[float] = None,
+    ) -> VisionDetectionBatch:
+        """Run inference and retain Vision-only diagnostic metadata."""
+
         path = Path(image_path)
         if not path.is_file():
             raise FileNotFoundError(f"image not found: {path}")
@@ -144,7 +167,7 @@ class YOLOEVisionDetector:
         result = results[0]
         height, width = (int(value) for value in result.orig_shape)
         boxes = result.boxes
-        detections: list[Detection] = []
+        detections: list[VisionDetection] = []
         if boxes is not None:
             coordinates = _to_list(boxes.xyxy)
             scores = _to_list(boxes.conf)
@@ -156,14 +179,14 @@ class YOLOEVisionDetector:
                 coordinates, scores, class_indexes
             ):
                 detections.append(
-                    Detection(
+                    VisionDetection(
                         label=_label_for(names, int(class_index)),
                         confidence=float(score),
                         bbox=tuple(float(value) for value in bbox),
                     )
                 )
 
-        return DetectionBatch(
+        return VisionDetectionBatch(
             source_id=source_id or f"stored:{path.name}",
             image_width=width,
             image_height=height,

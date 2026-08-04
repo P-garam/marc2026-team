@@ -1,15 +1,13 @@
-"""Vision-local result types for stored-image object detection.
-
-These contracts intentionally live inside ``vision_detector`` so the team's
-shared ``agent.schemas`` module can remain unchanged until the team agrees on
-cross-pipeline data contracts.
-"""
+"""Vision-local result types and common-schema conversion helpers."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
 from typing import Any, Iterable, Mapping, Optional, Tuple
+
+from agent.schemas import Detection as CommonDetection
+from agent.schemas import DetectionBatch as CommonDetectionBatch
 
 
 BBox = Tuple[float, float, float, float]
@@ -99,6 +97,24 @@ class Detection:
             mask_rle=payload.get("mask_rle"),
         )
 
+    def to_common(self, camera_id: str) -> CommonDetection:
+        """Convert to the v0.1 pipeline contract.
+
+        Vision-only fields such as ``prompt`` and ``mask_rle`` deliberately
+        remain local until the team defines their cross-module meaning.
+        """
+
+        return CommonDetection(
+            label=self.label,
+            confidence=self.confidence,
+            bbox=self.bbox,
+            representative_pixel=self.representative_pixel,
+            camera_id=camera_id,
+            near_landmark=None,
+            situation=None,
+            attributes={},
+        )
+
 
 @dataclass(frozen=True)
 class DetectionBatch:
@@ -172,3 +188,15 @@ class DetectionBatch:
             item for item in self.detections if label is None or item.label == label
         )
         return max(candidates, key=lambda item: item.confidence, default=None)
+
+    def to_common(self) -> CommonDetectionBatch:
+        """Map ``source_id`` to ``camera_id`` and drop local-only metadata."""
+
+        return CommonDetectionBatch(
+            camera_id=self.source_id,
+            image_width=self.image_width,
+            image_height=self.image_height,
+            detections=tuple(
+                detection.to_common(self.source_id) for detection in self.detections
+            ),
+        )

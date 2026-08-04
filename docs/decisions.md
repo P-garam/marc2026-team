@@ -1,5 +1,15 @@
 # Team Decision Log
 
+## 2026-08-04 - Stage 1 common interface v0.1
+
+- Manage cross-module `ParsedCommand`, `Detection`, `DetectionBatch`, and
+  `SelectedTarget` contracts in `agent/schemas.py`.
+- Convert Vision-local `source_id` to common `camera_id` before handing the
+  detector result to another module.
+- Keep Vision-only `model_name`, `inference_ms`, `timestamp_sec`, `prompt`, and
+  `mask_rle` fields local until their common meaning is agreed.
+- Keep `near_landmark` and `situation` optional in the first Vision output.
+
 ## 2026-08-04 — First stored-image detector
 
 - Use **YOLOE-26N-Seg** for the first Stage 1 detector implementation.
@@ -12,8 +22,8 @@
   its high recall came with 524 false positives and 33.67% precision.
 - Keep the detector output independent of Ultralytics by converting it to
   `Detection`/`DetectionBatch` immediately.
-- Keep those contracts local to `agent.vision_detector.types` for now; do not
-  modify the shared `agent/schemas.py` until the team coordinates that change.
+- Initially keep those contracts local to `agent.vision_detector.types`; this
+  temporary boundary is superseded by the common interface v0.1 decision above.
 - Keep all weights out of Git. Runtime must use locally prepared assets.
 - Before competition use, verify the Ultralytics/YOLOE AGPL-3.0 licensing fit
   and rerun the comparison on representative MARC CCTV frames.
