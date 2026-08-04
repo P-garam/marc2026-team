@@ -1,5 +1,12 @@
-"""Vision detection module (planned).
+"""Stored-image object detection for the Stage 1 pipeline."""
 
-Will convert CCTV images into detected objects/people/landmarks
-(bounding boxes + classes).
-"""
+from .types import Detection, DetectionBatch
+from .detector import DEFAULT_MODEL_PATH, DEFAULT_PROMPTS, YOLOEVisionDetector
+
+__all__ = [
+    "DEFAULT_MODEL_PATH",
+    "DEFAULT_PROMPTS",
+    "Detection",
+    "DetectionBatch",
+    "YOLOEVisionDetector",
+]
