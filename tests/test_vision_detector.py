@@ -128,7 +128,7 @@ class YOLOEVisionDetectorTests(unittest.TestCase):
         self.assertEqual(batch.best("person").confidence, 0.9)
         self.assertEqual(batch.to_dict(), payload)
 
-    def test_local_metadata_is_not_copied_to_common_attributes(self):
+    def test_adapter_preserves_detection_details_but_not_batch_metadata(self):
         local_detection = VisionDetection(
             label="person",
             confidence=0.91,
@@ -149,12 +149,23 @@ class YOLOEVisionDetectorTests(unittest.TestCase):
         common_batch = local_batch.to_common()
         common_payload = common_batch.to_dict()
 
-        self.assertEqual(common_batch.detections[0].attributes, {})
+        self.assertEqual(
+            common_batch.detections[0].attributes,
+            {
+                "prompt": "person near a bus stop",
+                "mask_rle": {"counts": "abc", "size": [720, 1280]},
+            },
+        )
         self.assertNotIn("model_name", common_payload)
         self.assertNotIn("inference_ms", common_payload)
         self.assertNotIn("timestamp_sec", common_payload)
-        self.assertNotIn("prompt", common_payload["detections"][0])
-        self.assertNotIn("mask_rle", common_payload["detections"][0])
+        self.assertEqual(
+            common_payload["detections"][0]["attributes"],
+            {
+                "prompt": "person near a bus stop",
+                "mask_rle": {"counts": "abc", "size": [720, 1280]},
+            },
+        )
 
     def test_rejects_invalid_common_detection(self):
         with self.assertRaises(ValueError):

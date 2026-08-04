@@ -100,9 +100,14 @@ class Detection:
     def to_common(self, camera_id: str) -> CommonDetection:
         """Convert to the v0.1 pipeline contract.
 
-        Vision-only fields such as ``prompt`` and ``mask_rle`` deliberately
-        remain local until the team defines their cross-module meaning.
+        Optional per-detection details are preserved in common ``attributes``.
         """
+
+        attributes: dict[str, Any] = {}
+        if self.prompt is not None:
+            attributes["prompt"] = self.prompt
+        if self.mask_rle is not None:
+            attributes["mask_rle"] = dict(self.mask_rle)
 
         return CommonDetection(
             label=self.label,
@@ -112,7 +117,7 @@ class Detection:
             camera_id=camera_id,
             near_landmark=None,
             situation=None,
-            attributes={},
+            attributes=attributes,
         )
 
 
