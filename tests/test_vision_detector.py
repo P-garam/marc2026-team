@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
 from pathlib import Path
 import tempfile
 import unittest
@@ -74,12 +75,12 @@ class YOLOEVisionDetectorTests(unittest.TestCase):
         self.assertEqual(model.prompts, ["person"])
         self.assertEqual(model.predict_arguments["conf"], 0.2)
         self.assertEqual(
-            batch.detections[0].to_dict(),
+            asdict(batch.detections[0]),
             {
                 "label": "person",
                 "confidence": 0.91,
-                "bbox": [100.0, 120.0, 250.0, 420.0],
-                "representative_pixel": [175.0, 420.0],
+                "bbox": (100.0, 120.0, 250.0, 420.0),
+                "representative_pixel": (175.0, 420.0),
                 "camera_id": "stored:frame.jpg",
                 "near_landmark": None,
                 "situation": None,
@@ -95,38 +96,40 @@ class YOLOEVisionDetectorTests(unittest.TestCase):
 
         self.assertEqual(batch.detections, ())
 
-    def test_common_schema_round_trip_and_best_detection(self):
-        payload = {
-            "camera_id": "camera-01",
-            "image_width": 640,
-            "image_height": 480,
-            "detections": [
-                {
-                    "label": "person",
-                    "confidence": 0.8,
-                    "bbox": [10, 20, 30, 100],
-                    "representative_pixel": [20, 100],
-                    "camera_id": "camera-01",
-                    "near_landmark": None,
-                    "situation": None,
-                    "attributes": {},
-                },
-                {
-                    "label": "person",
-                    "confidence": 0.9,
-                    "bbox": [40, 20, 80, 120],
-                    "representative_pixel": [60, 120],
-                    "camera_id": "camera-01",
-                    "near_landmark": None,
-                    "situation": None,
-                    "attributes": {},
-                },
-            ],
-        }
-        batch = DetectionBatch.from_dict(payload)
+    def test_common_batch_preserves_target_landmark_and_image_metadata(self):
+        local_batch = VisionDetectionBatch(
+            source_id="camera-01",
+            image_width=1920,
+            image_height=1080,
+            detections=(
+                VisionDetection(
+                    label="person",
+                    confidence=0.91,
+                    bbox=(100, 120, 250, 420),
+                ),
+                VisionDetection(
+                    label="bench",
+                    confidence=0.83,
+                    bbox=(500, 600, 900, 900),
+                ),
+            ),
+        )
 
-        self.assertEqual(batch.best("person").confidence, 0.9)
-        self.assertEqual(batch.to_dict(), payload)
+        common_batch = local_batch.to_common()
+
+        self.assertEqual(common_batch.camera_id, "camera-01")
+        self.assertEqual(
+            (common_batch.image_width, common_batch.image_height), (1920, 1080)
+        )
+        self.assertEqual(
+            [(item.label, item.camera_id) for item in common_batch.detections],
+            [("person", "camera-01"), ("bench", "camera-01")],
+        )
+        self.assertTrue(
+            all(isinstance(item, Detection) for item in common_batch.detections)
+        )
+        self.assertEqual(common_batch.detections[0].bbox, (100.0, 120.0, 250.0, 420.0))
+        self.assertEqual(common_batch.detections[1].bbox, (500.0, 600.0, 900.0, 900.0))
 
     def test_adapter_preserves_detection_details_but_not_batch_metadata(self):
         local_detection = VisionDetection(
@@ -147,7 +150,7 @@ class YOLOEVisionDetectorTests(unittest.TestCase):
         )
 
         common_batch = local_batch.to_common()
-        common_payload = common_batch.to_dict()
+        common_payload = asdict(common_batch)
 
         self.assertEqual(
             common_batch.detections[0].attributes,
@@ -167,13 +170,12 @@ class YOLOEVisionDetectorTests(unittest.TestCase):
             },
         )
 
-    def test_rejects_invalid_common_detection(self):
+    def test_rejects_invalid_vision_detection(self):
         with self.assertRaises(ValueError):
-            Detection(
+            VisionDetection(
                 label="person",
                 confidence=1.1,
                 bbox=(0, 0, 10, 10),
-                camera_id="camera-01",
             )
 
 

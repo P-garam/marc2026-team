@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import asdict
 import json
 from pathlib import Path
 
@@ -37,7 +38,7 @@ def main() -> None:
         image_size=args.image_size,
         device=args.device,
     )
-    payload = detector.detect(args.image).to_dict()
+    payload = asdict(detector.detect(args.image))
     rendered = json.dumps(payload, ensure_ascii=False, indent=2)
     if args.output is not None:
         args.output.parent.mkdir(parents=True, exist_ok=True)
