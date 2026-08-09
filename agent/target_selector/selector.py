@@ -7,7 +7,7 @@ and computes ground-contact representative pixels for high-precision 3D back-pro
 
 from typing import Any, Dict, List, Optional, Tuple, Union
 
-from agent.schemas import Detection, ParsedCommand, SelectedTarget
+from agent.schemas import Detection, DetectionBatch, ParsedCommand, SelectedTarget
 
 
 class TargetSelector:
@@ -17,31 +17,56 @@ class TargetSelector:
     def select_target(
         cls,
         parsed_command: Union[ParsedCommand, Dict[str, Any]],
-        detections: List[Union[Detection, Dict[str, Any]]],
-        landmarks: Optional[List[Any]] = None
+        detection_batch: Union[DetectionBatch, Dict[str, Any]]
     ) -> Optional[SelectedTarget]:
         """Select the best matching target candidate from detections."""
+        if isinstance(detection_batch, dict):
+            detections = detection_batch.get("detections", [])
+        else:
+            detections = getattr(detection_batch, "detections", [])
+
         if not detections:
             return None
 
         # Convert to standard dict/object access
-        target_type = str(parsed_command.get("target", "person")).lower()
-        desired_landmark = parsed_command.get("landmark")
-        desired_situation = str(parsed_command.get("situation", "normal")).lower()
-        attributes = parsed_command.get("attributes", {})
+        if isinstance(parsed_command, dict):
+            target_type = str(parsed_command.get("target", "person")).lower()
+            desired_landmark = parsed_command.get("landmark")
+            situation_raw = parsed_command.get("situation")
+            desired_situation = str(situation_raw or "normal").lower()
+            attributes = parsed_command.get("attributes", {})
+            relation = parsed_command.get("relation")
+        else:
+            target_type = str(getattr(parsed_command, "target", "person")).lower()
+            desired_landmark = getattr(parsed_command, "landmark", None)
+            situation_raw = getattr(parsed_command, "situation", None)
+            desired_situation = str(situation_raw or "normal").lower()
+            attributes = getattr(parsed_command, "attributes", {})
+            relation = getattr(parsed_command, "relation", None)
 
         best_cand = None
         highest_score = -1000.0
         best_reason = ""
+        
+        best_landmark_cand = None
+        highest_landmark_conf = -1.0
 
         for raw_cand in detections:
             # Ensure candidate is accessible as a dict/Detection
             cand = raw_cand if isinstance(raw_cand, dict) else raw_cand.to_dict()
-            score = float(cand.get("confidence", 0.5)) * 100.0
-            reasons = [f"Base conf({round(cand.get('confidence',0.5),2)})"]
+            conf = float(cand.get("confidence", 0.5))
+            
+            # Identify the best landmark detection if a landmark is requested
+            cand_label = str(cand.get("label", "")).lower()
+            if desired_landmark and cand_label == str(desired_landmark).lower():
+                if conf > highest_landmark_conf:
+                    highest_landmark_conf = conf
+                    best_landmark_cand = raw_cand
+
+            score = conf * 100.0
+            reasons = [f"Base conf({round(conf, 2)})"]
 
             # 1. Label match (Primary weight)
-            cand_label = str(cand.get("label", "")).lower()
             if cand_label == target_type:
                 score += 50.0
                 reasons.append(f"Label match(+50)")
@@ -50,7 +75,7 @@ class TargetSelector:
                 reasons.append(f"Label mismatch(-60)")
 
             # 2. Situation matching for human targets
-            cand_situation = str(cand.get("situation", "")).lower()
+            cand_situation = str(cand.get("situation") or "").lower()
             if cand_situation and cand_situation == desired_situation and desired_situation != "normal":
                 score += 35.0
                 reasons.append(f"SAR match '{desired_situation}'(+35)")
@@ -58,7 +83,7 @@ class TargetSelector:
                 score -= 15.0
 
             # 3. Landmark proximity verification
-            cand_landmark = str(cand.get("near_landmark", "")).lower()
+            cand_landmark = str(cand.get("near_landmark") or "").lower()
             if desired_landmark and cand_landmark:
                 if str(desired_landmark).lower() == cand_landmark:
                     score += 45.0
@@ -84,12 +109,20 @@ class TargetSelector:
         # Ensure we package into formal Detection and SelectedTarget objects
         det_obj = Detection.from_dict(best_cand) if isinstance(best_cand, dict) else best_cand
         rep_pixel = cls.get_representative_pixel(det_obj)
+        
+        landmark_det_obj = None
+        if best_landmark_cand is not None:
+            landmark_det_obj = Detection.from_dict(best_landmark_cand) if isinstance(best_landmark_cand, dict) else best_landmark_cand
 
         return SelectedTarget(
             detection=det_obj,
+            landmark_detection=landmark_det_obj,
             representative_pixel=rep_pixel,
             selection_score=round(highest_score, 2),
-            match_reason=best_reason
+            match_reason=best_reason,
+            landmark=desired_landmark,
+            relation=relation,
+            situation=situation_raw
         )
 
     @classmethod
@@ -117,5 +150,5 @@ class TargetSelector:
 
         return (0.0, 0.0)
 
-    def __call__(self, parsed_command: Any, detections: List[Any]) -> Optional[SelectedTarget]:
-        return self.select_target(parsed_command, detections)
+    def __call__(self, parsed_command: Any, detection_batch: Any) -> Optional[SelectedTarget]:
+        return self.select_target(parsed_command, detection_batch)

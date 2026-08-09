@@ -11,6 +11,7 @@ class TestCommandParser(unittest.TestCase):
         cmd = "빨간 벤치 오른쪽에 있는 사람을 찾아라."
         result = CommandParser.parse(cmd)
         self.assertIsInstance(result, ParsedCommand)
+        self.assertEqual(result.raw_command, cmd)
         self.assertEqual(result.target, "person")
         self.assertEqual(result.landmark, "bench")
         self.assertEqual(result["relation"], "right") # Testing dictionary backward compatibility
@@ -64,6 +65,7 @@ class TestCommandParser(unittest.TestCase):
         result = CommandParser.parse(cmd)
         self.assertEqual(result.target, "tumbler")
         self.assertEqual(result.landmark, "parking_lot")
+        self.assertIsNone(result.situation)
 
     def test_stage2_umbrella_beside_vending(self):
         cmd = "Pick up the umbrella beside the vending machine and bring it to the owner."

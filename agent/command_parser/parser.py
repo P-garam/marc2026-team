@@ -152,7 +152,7 @@ class CommandParser:
                     landmark = l_key
 
         # 4. Situation Detection (Relevant for humans in SAR context)
-        situation = "normal"
+        situation = None
         if target == "person":
             for s_key, keywords in cls.SITUATION_MAP.items():
                 if any(kw in text_lower for kw in keywords):
@@ -167,6 +167,7 @@ class CommandParser:
                 break
 
         return ParsedCommand(
+            raw_command=voice_command,
             target=target,
             landmark=landmark,
             relation=relation,
