@@ -1,107 +1,85 @@
-"""Internal data classes for the MARC 2026 Stage 1 & 2 pipeline.
+"""Common data types exchanged between the team's Stage 1 modules (v0.1).
 
-Provides typed, structured representations for communication between modules:
-    - CommandParser -> ParsedCommand
-    - VisionDetector -> Detection (grouped in DetectionBatch)
-    - TargetSelector -> SelectedTarget
-    - CoordinateTransformer -> WorldPoint
+These are internal types only. `marc_sdk.types.GroundingResult` remains the
+official submission type and is not duplicated here; `result_builder` is the
+single place that maps these types onto it.
+
+Scope of v0.1 (agreed in issue #7): the four types below, together with the
+module connection rules in `docs/interfaces.md`. The coordinate-transform types
+(`CameraParameters`, `WorldPoint`) and every coordinate-computation algorithm
+are deferred to v0.2 and must not be inferred from this module.
+
+Pixel convention: `bbox` and all pixel coordinates are expressed in the source
+CCTV frame's coordinate system. A module that infers on a resized image must
+convert back before handing values over. The frame size is whatever the runtime
+`CameraInfo` reports, so no fixed resolution is assumed anywhere in this module.
+
+Field order follows issue #7 except where Python's dataclass rule forces fields
+without defaults to come first. The field names, types, and nullability are
+unchanged.
 """
 
-from dataclasses import asdict, dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Dict, Optional, Sequence, Tuple
+
+BBox = Tuple[float, float, float, float]  # (x1, y1, x2, y2)
+Pixel = Tuple[float, float]  # (x, y)
 
 
 @dataclass
 class ParsedCommand:
-    """Structured representation of a natural language mission command."""
-    target: str = "person"                  # Primary target type (person, tumbler, umbrella, etc.)
-    landmark: Optional[str] = None          # Reference landmark object (bench, taxi, trash_can, etc.)
-    relation: Optional[str] = None          # Spatial relation (near, beside, behind, front, left, right, on, above)
-    situation: str = "normal"               # SAR category for human targets (accident, emergency, abnormal, normal)
-    attributes: Dict[str, Any] = field(default_factory=dict)  # Additional properties (e.g., landmark_color)
+    """Command Parser output: one mission command broken into its parts."""
 
-    def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
-
-    @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> "ParsedCommand":
-        return cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
-
-    def __getitem__(self, key: str) -> Any:
-        # Backward compatibility for dictionary-style indexing in tests or existing code
-        return getattr(self, key)
-
-    def get(self, key: str, default: Any = None) -> Any:
-        return getattr(self, key, default)
+    raw_command: str
+    target: str
+    landmark: Optional[str] = None
+    relation: Optional[str] = None
+    situation: Optional[str] = None
+    attributes: Dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
 class Detection:
-    """Single 2D bounding box and metadata from VisionDetector."""
-    label: str                              # Object class label
-    confidence: float                       # Confidence score (0.0 to 1.0)
-    bbox: List[float]                       # [x_min, y_min, x_max, y_max] in pixels
-    representative_pixel: Optional[List[float]] = None  # [pixel_x, pixel_y] representing ground contact point
-    situation: Optional[str] = None         # Estimated condition for person (normal, emergency, accident, abnormal)
-    near_landmark: Optional[str] = None     # Landmark detected directly adjacent to this detection
+    """One detected object, person, or landmark within a single CCTV frame."""
+
+    label: str
+    confidence: float
+    bbox: BBox
+    camera_id: str
+    representative_pixel: Optional[Pixel] = None
+    near_landmark: Optional[str] = None
+    situation: Optional[str] = None
     attributes: Dict[str, Any] = field(default_factory=dict)
 
-    def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
 
-    @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> "Detection":
-        return cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
+@dataclass
+class DetectionBatch:
+    """Vision Detector output: all detections from one CCTV frame.
 
-    def __getitem__(self, key: str) -> Any:
-        return getattr(self, key)
+    Carries the camera metadata that downstream modules need in order to relate
+    pixel coordinates back to the camera that produced them.
+    """
 
-    def get(self, key: str, default: Any = None) -> Any:
-        return getattr(self, key, default)
+    camera_id: str
+    image_width: Optional[int] = None
+    image_height: Optional[int] = None
+    detections: Sequence[Detection] = field(default_factory=list)
 
 
 @dataclass
 class SelectedTarget:
-    """The final chosen target output from TargetSelector."""
-    detection: Detection                    # The underlying detection candidate
-    representative_pixel: Tuple[float, float] # Final computed 2D pixel coordinate for 3D grounding
-    selection_score: float                  # Total matching score calculated during selection
-    match_reason: str = ""                  # Explanation of why this candidate was selected
+    """Target Selector output: the chosen target and its reference landmark.
 
-    def to_dict(self) -> Dict[str, Any]:
-        res = self.detection.to_dict()
-        res["representative_pixel"] = list(self.representative_pixel)
-        res["selection_score"] = self.selection_score
-        res["match_reason"] = self.match_reason
-        return res
+    `landmark_detection` is None when the command carries no landmark.
+    """
 
-    def __getattr__(self, name: str) -> Any:
-        # Delegate attribute access directly to underlying detection for convenience
-        try:
-            return getattr(self.detection, name)
-        except AttributeError:
-            raise AttributeError(f"'SelectedTarget' and its underlying 'Detection' have no attribute '{name}'")
-
-    def __getitem__(self, key: str) -> Any:
-        # Enable dict-like lookup delegating to detection properties + score
-        if key in ("representative_pixel", "selection_score", "match_reason", "detection"):
-            return getattr(self, key)
-        return getattr(self.detection, key)
-
-    def get(self, key: str, default: Any = None) -> Any:
-        try:
-            return self[key]
-        except AttributeError:
-            return default
-
-
-@dataclass
-class WorldPoint:
-    """3D coordinates converted from image space by CoordinateTransformer."""
-    x: float
-    y: float
-    z: float
-    frame_id: str = "map"
-
-    def to_list(self) -> List[float]:
-        return [self.x, self.y, self.z]
+    detection: Detection
+    representative_pixel: Pixel
+    selection_score: float
+    landmark_detection: Optional[Detection] = None
+    match_reason: str = ""
+    landmark: Optional[str] = None
+    relation: Optional[str] = None
+    situation: Optional[str] = None
