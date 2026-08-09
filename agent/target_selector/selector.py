@@ -5,9 +5,9 @@ applies multi-criteria scoring (label confidence, landmark proximity, situation 
 and computes ground-contact representative pixels for high-precision 3D back-projection.
 """
 
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import List, Optional, Tuple
 
-from agent.schemas import Detection, ParsedCommand, SelectedTarget
+from agent.schemas import Detection, DetectionBatch, ParsedCommand, SelectedTarget
 
 
 class TargetSelector:
@@ -16,41 +16,43 @@ class TargetSelector:
     @classmethod
     def select_target(
         cls,
-        parsed_command: Union[ParsedCommand, Dict[str, Any]],
-        detections: List[Union[Detection, Dict[str, Any]]],
-        landmarks: Optional[List[Any]] = None
+        parsed_command: ParsedCommand,
+        detection_batch: DetectionBatch
     ) -> Optional[SelectedTarget]:
         """Select the best matching target candidate from detections."""
-        if not detections:
+        if not detection_batch.detections:
             return None
 
-        # Convert to standard dict/object access
-        target_type = str(parsed_command.get("target", "person")).lower()
-        desired_landmark = parsed_command.get("landmark")
-        desired_situation = str(parsed_command.get("situation", "normal")).lower()
-        attributes = parsed_command.get("attributes", {})
+        target_type = parsed_command.target.lower()
+        desired_landmark = parsed_command.landmark
+        desired_situation = (parsed_command.situation or "normal").lower()
+        attributes = parsed_command.attributes or {}
 
-        best_cand = None
+        best_cand: Optional[Detection] = None
         highest_score = -1000.0
         best_reason = ""
 
-        for raw_cand in detections:
-            # Ensure candidate is accessible as a dict/Detection
-            cand = raw_cand if isinstance(raw_cand, dict) else raw_cand.to_dict()
-            score = float(cand.get("confidence", 0.5)) * 100.0
-            reasons = [f"Base conf({round(cand.get('confidence',0.5),2)})"]
+        landmark_candidates = []
+        if desired_landmark:
+            for det in detection_batch.detections:
+                if det.label.lower() == desired_landmark.lower():
+                    landmark_candidates.append(det)
+
+        for cand in detection_batch.detections:
+            score = cand.confidence * 100.0
+            reasons = [f"Base conf({round(cand.confidence, 2)})"]
 
             # 1. Label match (Primary weight)
-            cand_label = str(cand.get("label", "")).lower()
+            cand_label = cand.label.lower()
             if cand_label == target_type:
                 score += 50.0
-                reasons.append(f"Label match(+50)")
+                reasons.append("Label match(+50)")
             else:
                 score -= 60.0
-                reasons.append(f"Label mismatch(-60)")
+                reasons.append("Label mismatch(-60)")
 
             # 2. Situation matching for human targets
-            cand_situation = str(cand.get("situation", "")).lower()
+            cand_situation = (cand.situation or "").lower()
             if cand_situation and cand_situation == desired_situation and desired_situation != "normal":
                 score += 35.0
                 reasons.append(f"SAR match '{desired_situation}'(+35)")
@@ -58,20 +60,20 @@ class TargetSelector:
                 score -= 15.0
 
             # 3. Landmark proximity verification
-            cand_landmark = str(cand.get("near_landmark", "")).lower()
+            cand_landmark = (cand.near_landmark or "").lower()
             if desired_landmark and cand_landmark:
-                if str(desired_landmark).lower() == cand_landmark:
+                if desired_landmark.lower() == cand_landmark:
                     score += 45.0
                     reasons.append(f"Proximity to '{desired_landmark}'(+45)")
                 else:
                     score -= 10.0
 
-            # 4. Attribute matching (e.g. landmark color or target color)
-            cand_attr = cand.get("attributes", {})
+            # 4. Attribute matching
+            cand_attr = cand.attributes or {}
             if "landmark_color" in attributes and "landmark_color" in cand_attr:
                 if attributes["landmark_color"] == cand_attr["landmark_color"]:
                     score += 20.0
-                    reasons.append(f"Color match(+20)")
+                    reasons.append("Color match(+20)")
 
             if score > highest_score:
                 highest_score = score
@@ -81,41 +83,41 @@ class TargetSelector:
         if best_cand is None:
             return None
 
-        # Ensure we package into formal Detection and SelectedTarget objects
-        det_obj = Detection.from_dict(best_cand) if isinstance(best_cand, dict) else best_cand
-        rep_pixel = cls.get_representative_pixel(det_obj)
+        best_landmark_det = None
+        if desired_landmark and landmark_candidates:
+            # simple fallback: take highest conf landmark
+            best_landmark_det = max(landmark_candidates, key=lambda x: x.confidence)
+
+        rep_pixel = cls.get_representative_pixel(best_cand)
 
         return SelectedTarget(
-            detection=det_obj,
+            detection=best_cand,
             representative_pixel=rep_pixel,
             selection_score=round(highest_score, 2),
-            match_reason=best_reason
+            landmark_detection=best_landmark_det,
+            match_reason=best_reason,
+            landmark=parsed_command.landmark,
+            relation=parsed_command.relation,
+            situation=parsed_command.situation
         )
 
     @classmethod
-    def get_representative_pixel(cls, target: Union[Detection, Dict[str, Any]]) -> Tuple[float, float]:
+    def get_representative_pixel(cls, target: Detection) -> Tuple[float, float]:
         """Compute ground-level contact coordinate in image pixel space.
         
-        To overcome ground-level Z-variance (e.g. 10cm step between grass and road mentioned in SDK docs),
-        we avoid box center points and instead compute the bottom-center coordinate of the bounding box.
+        To overcome ground-level Z-variance, we avoid box center points 
+        and instead compute the bottom-center coordinate of the bounding box.
         """
-        if isinstance(target, dict):
-            rep = target.get("representative_pixel")
-            bbox = target.get("bbox")
-        else:
-            rep = target.representative_pixel
-            bbox = target.bbox
+        if target.representative_pixel and len(target.representative_pixel) >= 2:
+            return (float(target.representative_pixel[0]), float(target.representative_pixel[1]))
 
-        if rep and len(rep) >= 2:
-            return (float(rep[0]), float(rep[1]))
-
-        if bbox and len(bbox) == 4:
-            x_min, y_min, x_max, y_max = bbox
+        if target.bbox and len(target.bbox) == 4:
+            x_min, y_min, x_max, y_max = target.bbox
             center_x = (float(x_min) + float(x_max)) / 2.0
             bottom_y = float(y_max)  # Lowest edge representing contact with ground plane
             return (round(center_x, 2), round(bottom_y, 2))
 
         return (0.0, 0.0)
 
-    def __call__(self, parsed_command: Any, detections: List[Any]) -> Optional[SelectedTarget]:
-        return self.select_target(parsed_command, detections)
+    def __call__(self, parsed_command: ParsedCommand, detection_batch: DetectionBatch) -> Optional[SelectedTarget]:
+        return self.select_target(parsed_command, detection_batch)

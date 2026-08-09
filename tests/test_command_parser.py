@@ -1,6 +1,7 @@
 """Unit tests for agent.command_parser.CommandParser (compatible with unittest & pytest)."""
 
 import unittest
+import dataclasses
 from agent.command_parser.parser import CommandParser
 from agent.schemas import ParsedCommand
 
@@ -13,7 +14,7 @@ class TestCommandParser(unittest.TestCase):
         self.assertIsInstance(result, ParsedCommand)
         self.assertEqual(result.target, "person")
         self.assertEqual(result.landmark, "bench")
-        self.assertEqual(result["relation"], "right") # Testing dictionary backward compatibility
+        self.assertEqual(result.relation, "right")
         self.assertEqual(result.attributes.get("landmark_color"), "red")
 
     def test_korean_trashcan_left_emergency(self):
@@ -99,7 +100,7 @@ class TestCommandParser(unittest.TestCase):
         """Verify that ParsedCommand correctly serializes to dictionary for JSON/SDK compatibility."""
         cmd = "빨간 벤치 오른쪽에 있는 사람을 찾아라."
         result = CommandParser.parse(cmd)
-        data_dict = result.to_dict()
+        data_dict = dataclasses.asdict(result)
         self.assertIsInstance(data_dict, dict)
         self.assertEqual(data_dict["target"], "person")
         self.assertEqual(data_dict["landmark"], "bench")

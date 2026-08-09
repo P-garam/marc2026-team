@@ -167,6 +167,7 @@ class CommandParser:
                 break
 
         return ParsedCommand(
+            raw_command=voice_command,
             target=target,
             landmark=landmark,
             relation=relation,
