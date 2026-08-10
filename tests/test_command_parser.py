@@ -1,7 +1,110 @@
-"""Tests for agent.command_parser (planned).
+"""Unit tests for agent.command_parser.CommandParser (compatible with unittest & pytest)."""
 
-TODO: no tests implemented yet. Once agent/command_parser/parser.py and the
-ParsedCommand schema exist, add cases comparing sample voice_command
-strings against their expected parsed structure (see
-tests/fixtures/ for sample data once created).
-"""
+import unittest
+import dataclasses
+from agent.command_parser.parser import CommandParser
+from agent.schemas import ParsedCommand
+
+
+class TestCommandParser(unittest.TestCase):
+
+    def test_korean_bench_right_person(self):
+        cmd = "빨간 벤치 오른쪽에 있는 사람을 찾아라."
+        result = CommandParser.parse(cmd)
+        self.assertIsInstance(result, ParsedCommand)
+        self.assertEqual(result.target, "person")
+        self.assertEqual(result.landmark, "bench")
+        self.assertEqual(result.relation, "right")
+        self.assertEqual(result.attributes.get("landmark_color"), "red")
+
+    def test_korean_trashcan_left_emergency(self):
+        cmd = "파란색 쓰레기통 왼쪽에 쓰러져 있는 사람을 찾으시오."
+        result = CommandParser.parse(cmd)
+        self.assertEqual(result.target, "person")
+        self.assertEqual(result.landmark, "trash_can")
+        self.assertEqual(result.relation, "left")
+        self.assertEqual(result.situation, "emergency")
+        self.assertEqual(result.attributes.get("landmark_color"), "blue")
+
+    def test_korean_police_car_colacan(self):
+        cmd = "경찰차 근처에 있는 콜라 캔을 찾아주세요."
+        result = CommandParser.parse(cmd)
+        self.assertEqual(result.target, "cola_can")
+        self.assertEqual(result.landmark, "police_car")
+        self.assertEqual(result.relation, "near")
+
+    def test_english_mock_bench_taxi(self):
+        cmd = "Find the person lying face-down on the bench near the taxi."
+        result = CommandParser.parse(cmd)
+        self.assertEqual(result.target, "person")
+        self.assertEqual(result.landmark, "bench")
+        self.assertEqual(result.situation, "abnormal")
+
+    def test_english_mock_collapsed_parking_lot(self):
+        cmd = "Find the person collapsed on the parking lot floor."
+        result = CommandParser.parse(cmd)
+        self.assertEqual(result.target, "person")
+        self.assertEqual(result.landmark, "parking_lot")
+        self.assertEqual(result.situation, "emergency")
+
+    def test_english_mock_accident_immobile(self):
+        cmd = "Several people are in the parking lot; one is completely face-down and immobile; find the most critical one."
+        result = CommandParser.parse(cmd)
+        self.assertEqual(result.target, "person")
+        self.assertEqual(result.situation, "accident")
+
+    def test_english_mock_vending_machine(self):
+        cmd = "Someone is up where people should not be; find the person who climbed on top of the drink machine."
+        result = CommandParser.parse(cmd)
+        self.assertEqual(result.target, "person")
+        self.assertEqual(result.landmark, "vending_machine")
+        self.assertEqual(result.situation, "abnormal")
+
+    def test_stage2_tumbler(self):
+        cmd = "Pick up the tumbler dropped on the parking lot floor and bring it to the owner."
+        result = CommandParser.parse(cmd)
+        self.assertEqual(result.target, "tumbler")
+        self.assertEqual(result.landmark, "parking_lot")
+
+    def test_stage2_umbrella_beside_vending(self):
+        cmd = "Pick up the umbrella beside the vending machine and bring it to the owner."
+        result = CommandParser.parse(cmd)
+        self.assertEqual(result.target, "umbrella")
+        self.assertEqual(result.landmark, "vending_machine")
+        self.assertEqual(result.relation, "beside")
+
+    def test_stage2_pencilcase_near_picnic_table(self):
+        cmd = "Pick up the pencil case near the picnic table and bring it to the owner."
+        result = CommandParser.parse(cmd)
+        self.assertEqual(result.target, "pencilcase")
+        self.assertEqual(result.landmark, "picnic_table")
+        self.assertEqual(result.relation, "near")
+
+    def test_word_boundary_trash_can_vs_cola_can(self):
+        """Verify that 'trash can' is not falsely identified as 'cola can' due to substring 'can'."""
+        cmd = "Find the person fallen down near the trash can."
+        result = CommandParser.parse(cmd)
+        self.assertEqual(result.target, "person")
+        self.assertEqual(result.landmark, "trash_can")
+        self.assertNotEqual(result.target, "cola_can")
+
+    def test_multi_landmark_distance_scoring(self):
+        """Verify syntax proximity scoring when multiple landmarks appear in a single sentence."""
+        cmd = "People are relaxing at the picnic table; find the person near the vending machine who climbed on top of it."
+        result = CommandParser.parse(cmd)
+        # vending_machine is closer to 'near' and 'on top' than picnic_table, so it should be prioritized
+        self.assertEqual(result.landmark, "vending_machine")
+        self.assertEqual(result.situation, "abnormal")
+
+    def test_dataclass_serialization(self):
+        """Verify that ParsedCommand correctly serializes to dictionary for JSON/SDK compatibility."""
+        cmd = "빨간 벤치 오른쪽에 있는 사람을 찾아라."
+        result = CommandParser.parse(cmd)
+        data_dict = dataclasses.asdict(result)
+        self.assertIsInstance(data_dict, dict)
+        self.assertEqual(data_dict["target"], "person")
+        self.assertEqual(data_dict["landmark"], "bench")
+
+
+if __name__ == "__main__":
+    unittest.main()
