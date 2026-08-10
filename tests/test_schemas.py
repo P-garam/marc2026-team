@@ -52,7 +52,12 @@ class TestDetection(unittest.TestCase):
         )
 
     def test_required_fields_only(self):
-        det = Detection(label="mug", confidence=0.9, bbox=(1.0, 2.0, 3.0, 4.0), camera_id="rig_1_a")
+        det = Detection(
+            label="mug",
+            confidence=0.9,
+            bbox=(1.0, 2.0, 3.0, 4.0),
+            camera_id="rig_1_a",
+        )
         self.assertIsNone(det.representative_pixel)
         self.assertIsNone(det.near_landmark)
         self.assertIsNone(det.situation)
@@ -77,9 +82,17 @@ class TestDetectionBatch(unittest.TestCase):
         self.assertEqual(list(batch.detections), [])
 
     def test_carries_camera_metadata(self):
-        det = Detection(label="mug", confidence=0.9, bbox=(1.0, 2.0, 3.0, 4.0), camera_id="rig_1_a")
+        det = Detection(
+            label="mug",
+            confidence=0.9,
+            bbox=(1.0, 2.0, 3.0, 4.0),
+            camera_id="rig_1_a",
+        )
         batch = DetectionBatch(
-            camera_id="rig_1_a", image_width=1920, image_height=1080, detections=[det]
+            camera_id="rig_1_a",
+            image_width=1920,
+            image_height=1080,
+            detections=[det],
         )
         self.assertEqual(batch.camera_id, det.camera_id)
         self.assertEqual((batch.image_width, batch.image_height), (1920, 1080))
@@ -102,9 +115,16 @@ class TestSelectedTarget(unittest.TestCase):
         )
 
     def test_landmark_detection_defaults_to_none(self):
-        det = Detection(label="mug", confidence=0.9, bbox=(1.0, 2.0, 3.0, 4.0), camera_id="rig_1_a")
+        det = Detection(
+            label="mug",
+            confidence=0.9,
+            bbox=(1.0, 2.0, 3.0, 4.0),
+            camera_id="rig_1_a",
+        )
         selected = SelectedTarget(
-            detection=det, representative_pixel=(2.0, 4.0), selection_score=1.0
+            detection=det,
+            representative_pixel=(2.0, 4.0),
+            selection_score=1.0,
         )
         self.assertIsNone(selected.landmark_detection)
         self.assertEqual(selected.match_reason, "")
@@ -113,9 +133,17 @@ class TestSelectedTarget(unittest.TestCase):
         self.assertIsNone(selected.situation)
 
     def test_landmark_detection_holds_a_detection(self):
-        target = Detection(label="mug", confidence=0.9, bbox=(1.0, 2.0, 3.0, 4.0), camera_id="rig_1_a")
+        target = Detection(
+            label="mug",
+            confidence=0.9,
+            bbox=(1.0, 2.0, 3.0, 4.0),
+            camera_id="rig_1_a",
+        )
         landmark = Detection(
-            label="picnic_table", confidence=0.8, bbox=(0.0, 0.0, 9.0, 9.0), camera_id="rig_1_a"
+            label="picnic_table",
+            confidence=0.8,
+            bbox=(0.0, 0.0, 9.0, 9.0),
+            camera_id="rig_1_a",
         )
         selected = SelectedTarget(
             detection=target,
@@ -126,7 +154,9 @@ class TestSelectedTarget(unittest.TestCase):
             relation="on",
         )
         self.assertEqual(selected.landmark_detection.label, "picnic_table")
-        self.assertEqual(selected.landmark_detection.camera_id, selected.detection.camera_id)
+        self.assertEqual(
+            selected.landmark_detection.camera_id, selected.detection.camera_id
+        )
 
 
 if __name__ == "__main__":

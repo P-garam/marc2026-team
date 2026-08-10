@@ -126,3 +126,20 @@ v0.1 확정 이후에도 이 문서를 근거로 특정 방식을 가정하지 �
 
 이 문서와 `agent/schemas.py`는 함께 변경한다.
 공통 타입이나 연결 규칙을 바꿀 때는 Issue #7 또는 후속 인터페이스 이슈에서 합의한 뒤 반영한다.
+
+---
+
+## 5. Vision Detector 구현 메모
+
+`YOLOEVisionDetector.detect(image_path, source_id=None, timestamp_sec=None)`는
+공통 `agent.schemas.DetectionBatch`를 반환한다. Vision 내부의 `source_id`는
+공통 출력에서 `camera_id`로 매핑하며, 원본 `image_width`와 `image_height`를 유지한다.
+
+Vision 진단이 필요한 경우 `YOLOEVisionDetector.detect_local(...)`을 사용해
+`agent.vision_detector.types.DetectionBatch`를 반환받을 수 있다. 탐지별
+`prompt`와 `mask_rle`은 값이 있을 때 공통 `Detection.attributes`에 보존한다.
+배치 단위 `model_name`, `inference_ms`, `timestamp_sec`는 v0.1에서 Vision 내부
+타입에만 유지한다.
+
+Detector는 외부 API를 호출하지 않으며, 실행에 필요한 모델 파일은 `models/`
+아래에 별도로 준비한다.

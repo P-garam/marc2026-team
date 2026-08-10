@@ -23,6 +23,7 @@ venv/
 *.weights
 *.ckpt
 *.safetensors
+/models/*.ts
 
 # -- Datasets / large images / experiment outputs --
 datasets/
@@ -31,6 +32,7 @@ data/raw/
 *.mp4
 *.avi
 experiments/logs/
+/outputs/
 
 # -- Test caches --
 .pytest_cache/

@@ -1,0 +1,45 @@
+{
+  "source_id": "stored:bus.jpg",
+  "image_width": 810,
+  "image_height": 1080,
+  "model_name": "YOLOE-26N-Seg",
+  "inference_ms": 21.54,
+  "detections": [
+    {
+      "label": "person",
+      "confidence": 0.9183,
+      "bbox": [226.06, 405.9, 342.02, 859.39],
+      "representative_pixel": [284.04, 859.39]
+    },
+    {
+      "label": "person",
+      "confidence": 0.9124,
+      "bbox": [53.04, 398.92, 238.53, 900.23],
+      "representative_pixel": [145.785, 900.23]
+    },
+    {
+      "label": "bus",
+      "confidence": 0.8698,
+      "bbox": [10.17, 233.03, 802.3, 746.01],
+      "representative_pixel": [406.235, 746.01]
+    },
+    {
+      "label": "person",
+      "confidence": 0.8691,
+      "bbox": [670.97, 391.7, 810.0, 875.3],
+      "representative_pixel": [740.485, 875.3]
+    },
+    {
+      "label": "person",
+      "confidence": 0.6489,
+      "bbox": [0.02, 526.39, 70.79, 880.68],
+      "representative_pixel": [35.405, 880.68]
+    },
+    {
+      "label": "person",
+      "confidence": 0.3166,
+      "bbox": [0.0, 542.95, 63.12, 874.07],
+      "representative_pixel": [31.56, 874.07]
+    }
+  ]
+}
