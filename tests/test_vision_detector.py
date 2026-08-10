@@ -80,7 +80,7 @@ class YOLOEVisionDetectorTests(unittest.TestCase):
                 "label": "person",
                 "confidence": 0.91,
                 "bbox": (100.0, 120.0, 250.0, 420.0),
-                "representative_pixel": (175.0, 420.0),
+                "representative_pixel": None,
                 "camera_id": "stored:frame.jpg",
                 "near_landmark": None,
                 "situation": None,
@@ -130,6 +130,25 @@ class YOLOEVisionDetectorTests(unittest.TestCase):
         )
         self.assertEqual(common_batch.detections[0].bbox, (100.0, 120.0, 250.0, 420.0))
         self.assertEqual(common_batch.detections[1].bbox, (500.0, 600.0, 900.0, 900.0))
+        self.assertTrue(
+            all(
+                item.representative_pixel is None
+                for item in common_batch.detections
+            )
+        )
+
+    def test_preserves_missing_representative_pixel_in_local_serialization(self):
+        detection = VisionDetection(
+            label="person",
+            confidence=0.91,
+            bbox=(100, 120, 250, 420),
+        )
+
+        payload = detection.to_dict()
+
+        self.assertIsNone(detection.representative_pixel)
+        self.assertIsNone(payload["representative_pixel"])
+        self.assertIsNone(VisionDetection.from_dict(payload).representative_pixel)
 
     def test_adapter_preserves_detection_details_but_not_batch_metadata(self):
         local_detection = VisionDetection(
@@ -159,6 +178,7 @@ class YOLOEVisionDetectorTests(unittest.TestCase):
                 "mask_rle": {"counts": "abc", "size": [720, 1280]},
             },
         )
+        self.assertIsNone(common_batch.detections[0].representative_pixel)
         self.assertNotIn("model_name", common_payload)
         self.assertNotIn("inference_ms", common_payload)
         self.assertNotIn("timestamp_sec", common_payload)

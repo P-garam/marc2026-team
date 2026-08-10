@@ -35,10 +35,12 @@ YOLOE 임계값은 0.15, 입력 크기는 640이었습니다.
 - 프롬프트: MARC 후보 17개
 - 워밍업 후 5회 중앙값: 21.54 ms
 - 검출: 사람 5개와 버스 1개
-- 공통 형식 결과: `docs/experiments/week1_yoloe_bus_result.json`
+- 초기 Vision 내부 형식 결과: `docs/experiments/week1_yoloe_bus_result.json`
 
-`representative_pixel`은 후속 지면 좌표 변환을 고려해 박스 중심이 아니라
-박스의 아래쪽 중앙 `((x1+x2)/2, y2)`으로 계산합니다.
+초기 실험 결과에서는 `representative_pixel`을 박스의 아래쪽 중앙
+`((x1+x2)/2, y2)`으로 계산했습니다. 확정된 공통 스키마 v0.1 구현에서는
+대표 픽셀 선정 방식을 Vision에서 고정하지 않으며, 값이 제공되지 않으면
+`None`을 그대로 전달합니다.
 
 ## 설치와 실행
 

@@ -49,9 +49,7 @@ class Detection:
             raise ValueError("bbox must satisfy x1 <= x2 and y1 <= y2")
 
         representative = self.representative_pixel
-        if representative is None:
-            representative = ((x1 + x2) / 2.0, y2)
-        else:
+        if representative is not None:
             representative = _finite_tuple(
                 representative, 2, "representative_pixel"
             )
@@ -78,7 +76,11 @@ class Detection:
             "label": self.label,
             "confidence": self.confidence,
             "bbox": list(self.bbox),
-            "representative_pixel": list(self.representative_pixel),
+            "representative_pixel": (
+                None
+                if self.representative_pixel is None
+                else list(self.representative_pixel)
+            ),
         }
         if self.prompt is not None:
             payload["prompt"] = self.prompt

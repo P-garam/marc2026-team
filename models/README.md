@@ -34,7 +34,7 @@ Ultralytics를 준비하십시오.
 python -m unittest discover -s tests -p "test_vision_detector.py" -v
 ```
 
-정상이면 4개 테스트가 모두 `ok`로 끝나고 마지막에 `OK`가 출력됩니다.
+정상이면 6개 테스트가 모두 `ok`로 끝나고 마지막에 `OK`가 출력됩니다.
 
 ### 2. 저장 이미지 실추론
 
@@ -47,8 +47,11 @@ python -m agent.vision_detector tests/fixtures/vision/bus.jpg --model models/yol
 
 정상 실행되면 표준 출력에 JSON이 표시됩니다. 샘플 이미지에서는 사람 5개와 버스 1개가
 탐지되는 것을 확인했으며, 버스 신뢰도는 약 `0.8698`이었습니다. 실행 환경에 따라 신뢰도와
-추론 시간에는 작은 차이가 생길 수 있습니다. 출력에는 최소한 `label`, `confidence`, `bbox`,
-`representative_pixel`, `model_name`, `inference_ms`가 포함되어야 합니다.
+추론 시간에는 작은 차이가 생길 수 있습니다. 공통 출력에는 `camera_id`, `image_width`,
+`image_height`, `detections`가 포함되며, 각 Detection에는 `label`, `confidence`, `bbox`,
+`representative_pixel` 등이 포함됩니다. Vision에서 대표 픽셀을 별도로 제공하지 않으면
+`representative_pixel`은 `null`로 출력됩니다. `model_name`, `inference_ms`,
+`timestamp_sec`는 Vision 내부 타입에만 유지합니다.
 
 GPU를 사용할 수 없으면 `--device 0`을 `--device cpu`로 바꿉니다. CPU 결과는 확인용으로
 사용할 수 있지만 GPU 성능 수치와 직접 비교하지 않습니다. 처음 실행은 모델 초기화 때문에
