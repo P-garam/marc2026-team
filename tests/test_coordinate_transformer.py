@@ -1,7 +1,345 @@
-"""Tests for agent.coordinate_transformer (planned).
+"""coordinate_transformer test.
 
-TODO: no tests implemented yet. Once
-agent/coordinate_transformer/transformer.py exists, add cases using
-hand-computed intrinsic/extrinsic/pixel inputs and asserting the resulting
-world coordinate matches within a tolerance.
+실행:
+    $env:PYTHONPATH = "<저장소 루트>"
+    python tests/test_coordinate_transformer.py
 """
+
+import math
+import unittest
+
+from agent.coordinate_transformer.camera_pose_provider import StaticCameraPoseProvider
+from agent.coordinate_transformer.transformer import (
+    bottom_center_of,
+    intersect_ray_with_plane,
+    pixel_to_ray,
+    pixel_to_world,
+    representative_pixel_of,
+    transform_selected_target,
+    world_to_pixel,
+)
+from agent.coordinate_transformer.types import (
+    CameraExtrinsic,
+    CameraIntrinsics,
+    TransformFailure,
+    WorldPoint,
+)
+from agent.schemas import Detection, DetectionBatch, SelectedTarget
+
+"""# Mock 카메라"""
+
+INTRINSICS = CameraIntrinsics(fx=1000.0, fy=1000.0, cx=640.0, cy=360.0, width=1280, height=720)
+
+# 지면에서 8m 위에 매달려 똑바로 아래를 내려다보는 카메라.
+DOWNWARD_CAM = CameraExtrinsic(
+    position_world=(-60.0, 150.0, 24.5),
+    rotation_cam_to_world=(1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, -1.0),
+)
+
+# 수평으로 world +X 방향을 바라보는 카메라.
+HORIZONTAL_CAM = CameraExtrinsic(
+    position_world=(0.0, 0.0, 20.0),
+    rotation_cam_to_world=(0.0, 0.0, 1.0, -1.0, 0.0, 0.0, 0.0, -1.0, 0.0),
+)
+
+# ground height
+GROUND_Z = 16.5
+
+CAMERA_ID = "rig_3_b"
+
+
+class TestPixelToWorld(unittest.TestCase):
+    """픽셀 좌표계 -> world 좌표계 변환 테스트"""
+
+    def test_hand_calculated_example(self):
+        result = pixel_to_world((740.0, 510.0), INTRINSICS, DOWNWARD_CAM, GROUND_Z)
+
+        self.assertTrue(result.ok)
+        self.assertIsNone(result.failure)
+        self.assertAlmostEqual(result.point.x, -59.2, places=6)
+        self.assertAlmostEqual(result.point.y, 148.8, places=6)
+        self.assertAlmostEqual(result.point.z, GROUND_Z, places=6)
+
+    def test_center_pixel_lands_directly_below_camera(self):
+        """기대: 카메라 바로 밑이 나와야 함."""
+        result = pixel_to_world((640.0, 360.0), INTRINSICS, DOWNWARD_CAM, GROUND_Z)
+
+        self.assertTrue(result.ok)
+        self.assertAlmostEqual(result.point.x, -60.0, places=6)
+        self.assertAlmostEqual(result.point.y, 150.0, places=6)
+
+    def test_result_z_is_exactly_the_ground_plane(self):
+        """기대: 여기서 부동소수점 오차가 발생하면 안됨."""
+        result = pixel_to_world((1100.0, 700.0), INTRINSICS, DOWNWARD_CAM, GROUND_Z)
+
+        self.assertTrue(result.ok)
+        self.assertEqual(result.point.z, GROUND_Z)
+
+
+class TestRay(unittest.TestCase):
+    def test_ray_starts_at_camera_position(self):
+        origin, _direction = pixel_to_ray((740.0, 510.0), INTRINSICS, DOWNWARD_CAM)
+        self.assertEqual(origin, DOWNWARD_CAM.position_world)
+
+    def test_downward_camera_produces_downward_ray(self):
+        _origin, direction = pixel_to_ray((740.0, 510.0), INTRINSICS, DOWNWARD_CAM)
+
+        self.assertAlmostEqual(direction[0], 0.1, places=6)
+        self.assertAlmostEqual(direction[1], -0.15, places=6)
+        self.assertAlmostEqual(direction[2], -1.0, places=6)
+        self.assertLess(direction[2], 0.0, "내려다보는 카메라의 광선은 아래를 향해야 함")
+
+    def test_uncalibrated_intrinsics_are_rejected(self):
+        """기대: fx가 분모이므로 0이면 계산을 하면 안됨."""
+        broken = CameraIntrinsics(fx=0.0, fy=0.0, cx=640.0, cy=360.0)
+        with self.assertRaises(ValueError):
+            pixel_to_ray((740.0, 510.0), broken, DOWNWARD_CAM)
+
+
+class TestDepthIsLost(unittest.TestCase):
+    """기대: 픽셀 하나가 ray에 대응하는 것 확인."""
+
+    def test_points_along_one_ray_share_a_pixel(self):
+        # 같은 광선 위의 서로 다른 두 점 (t = 8, t = 4)
+        near = WorldPoint(x=-59.6, y=149.4, z=20.5)
+        far = WorldPoint(x=-59.2, y=148.8, z=16.5)
+
+        pixel_near = world_to_pixel(near, INTRINSICS, DOWNWARD_CAM)
+        pixel_far = world_to_pixel(far, INTRINSICS, DOWNWARD_CAM)
+
+        self.assertAlmostEqual(pixel_near[0], pixel_far[0], places=6)
+        self.assertAlmostEqual(pixel_near[1], pixel_far[1], places=6)
+
+
+class TestRoundTrip(unittest.TestCase):
+    """기대: 정방향으로 만든 픽셀을 역투영하면 원래 점이 돌아와야 함."""
+
+    def test_world_to_pixel_to_world(self):
+        original = WorldPoint(x=-55.0, y=145.0, z=GROUND_Z)
+
+        pixel = world_to_pixel(original, INTRINSICS, DOWNWARD_CAM)
+        self.assertIsNotNone(pixel)
+
+        result = pixel_to_world(pixel, INTRINSICS, DOWNWARD_CAM, GROUND_Z)
+
+        self.assertTrue(result.ok)
+        self.assertAlmostEqual(result.point.x, original.x, places=6)
+        self.assertAlmostEqual(result.point.y, original.y, places=6)
+        self.assertAlmostEqual(result.point.z, original.z, places=6)
+
+    def test_round_trip_holds_with_non_zero_skew(self):
+        """기대: skew는 ROS 규격상 0이지만 0이 아니어도 식이 일관되는지 확인."""
+        skewed = CameraIntrinsics(
+            fx=1000.0, fy=1000.0, cx=640.0, cy=360.0, skew=5.0, width=1280, height=720
+        )
+        original = WorldPoint(x=-57.0, y=147.0, z=GROUND_Z)
+
+        pixel = world_to_pixel(original, skewed, DOWNWARD_CAM)
+        result = pixel_to_world(pixel, skewed, DOWNWARD_CAM, GROUND_Z)
+
+        self.assertTrue(result.ok)
+        self.assertAlmostEqual(result.point.x, original.x, places=6)
+        self.assertAlmostEqual(result.point.y, original.y, places=6)
+
+    def test_point_behind_camera_has_no_pixel(self):
+        behind = WorldPoint(x=-60.0, y=150.0, z=30.0) 
+        self.assertIsNone(world_to_pixel(behind, INTRINSICS, DOWNWARD_CAM))
+
+
+class TestFailures(unittest.TestCase):
+    def test_no_intrinsics(self):
+        result = pixel_to_world((740.0, 510.0), None, DOWNWARD_CAM, GROUND_Z)
+        self.assertFalse(result.ok)
+        self.assertIs(result.failure, TransformFailure.NO_INTRINSICS)
+
+    def test_uncalibrated_camera(self):
+        # ROS 규격: K가 전부 0이면 보정되지 않은 카메라임.
+        uncalibrated = CameraIntrinsics(fx=0.0, fy=0.0, cx=0.0, cy=0.0)
+        result = pixel_to_world((740.0, 510.0), uncalibrated, DOWNWARD_CAM, GROUND_Z)
+        self.assertFalse(result.ok)
+        self.assertIs(result.failure, TransformFailure.UNCALIBRATED)
+
+    def test_distortion_is_not_supported_yet(self):
+        distorted = CameraIntrinsics(
+            fx=1000.0, fy=1000.0, cx=640.0, cy=360.0,
+            distortion=(-0.3, 0.1, 0.0, 0.0, 0.0), distortion_model="plumb_bob",
+        )
+        result = pixel_to_world((740.0, 510.0), distorted, DOWNWARD_CAM, GROUND_Z)
+        self.assertFalse(result.ok)
+        self.assertIs(result.failure, TransformFailure.DISTORTION_UNSUPPORTED)
+
+    def test_all_zero_distortion_is_fine(self):
+        no_distortion = CameraIntrinsics(
+            fx=1000.0, fy=1000.0, cx=640.0, cy=360.0, distortion=(0.0, 0.0, 0.0, 0.0, 0.0)
+        )
+        result = pixel_to_world((740.0, 510.0), no_distortion, DOWNWARD_CAM, GROUND_Z)
+        self.assertTrue(result.ok)
+
+    def test_no_extrinsic(self):
+        result = pixel_to_world((740.0, 510.0), INTRINSICS, None, GROUND_Z)
+        self.assertFalse(result.ok)
+        self.assertIs(result.failure, TransformFailure.NO_EXTRINSIC)
+
+    def test_ray_parallel_to_ground(self):
+        result = pixel_to_world((640.0, 360.0), INTRINSICS, HORIZONTAL_CAM, GROUND_Z)
+        self.assertFalse(result.ok)
+        self.assertIs(result.failure, TransformFailure.RAY_PARALLEL_TO_GROUND)
+
+    def test_intersection_behind_camera(self):
+        result = pixel_to_world((640.0, 260.0), INTRINSICS, HORIZONTAL_CAM, GROUND_Z)
+        self.assertFalse(result.ok)
+        self.assertIs(result.failure, TransformFailure.INTERSECTION_BEHIND_CAMERA)
+
+    def test_failure_result_has_no_point(self):
+        result = pixel_to_world((740.0, 510.0), None, DOWNWARD_CAM, GROUND_Z)
+        self.assertIsNone(result.point)
+
+
+class TestGroundHeightError(unittest.TestCase):
+    """지면 높이를 틀렸을 때 오차 분석."""
+
+    def test_steep_view_is_barely_affected(self):
+        correct = pixel_to_world((740.0, 510.0), INTRINSICS, DOWNWARD_CAM, GROUND_Z)
+        wrong = pixel_to_world((740.0, 510.0), INTRINSICS, DOWNWARD_CAM, GROUND_Z - 0.1)
+
+        error = math.dist(
+            (correct.point.x, correct.point.y), (wrong.point.x, wrong.point.y)
+        )
+        # 거의 수직으로 내려다보므로 10cm 오차가 2cm 미만.
+        self.assertLess(error, 0.02)
+
+    def test_shallow_view_amplifies_the_error(self):
+        # 수평 10 : 수직 1 로 완만하게 내려다보는 ray.
+        origin = (0.0, 0.0, 20.0)
+        direction = (1.0, 0.0, -0.1)
+
+        correct = intersect_ray_with_plane(origin, direction, 12.0)
+        wrong = intersect_ray_with_plane(origin, direction, 11.9)
+
+        error = math.dist(
+            (correct.point.x, correct.point.y), (wrong.point.x, wrong.point.y)
+        )
+        # 같은 10cm인데 오차가 1m로 커짐. -> 수평거리/높이차 비율만큼 증폭됨.
+        self.assertAlmostEqual(error, 1.0, places=6)
+
+
+class TestRepresentativePixel(unittest.TestCase):
+    def test_bottom_center_formula(self):
+        self.assertEqual(bottom_center_of((100.0, 120.0, 250.0, 420.0)), (175.0, 420.0))
+
+    def test_uses_representative_pixel_when_present(self):
+        detection = Detection(
+            label="person", confidence=0.9, bbox=(100.0, 120.0, 250.0, 420.0),
+            camera_id=CAMERA_ID, representative_pixel=(200.0, 400.0),
+        )
+        self.assertEqual(representative_pixel_of(detection), (200.0, 400.0))
+
+    def test_falls_back_to_bottom_center(self):
+        detection = Detection(
+            label="person", confidence=0.9, bbox=(100.0, 120.0, 250.0, 420.0),
+            camera_id=CAMERA_ID,
+        )
+        self.assertEqual(representative_pixel_of(detection), (175.0, 420.0))
+
+
+class TestTransformSelectedTarget(unittest.TestCase):
+    """파이프라인 연결부. provider는 mock."""
+
+    def setUp(self):
+        self.provider = StaticCameraPoseProvider(
+            extrinsics={CAMERA_ID: DOWNWARD_CAM},
+            ground_heights={CAMERA_ID: GROUND_Z},
+        )
+        self.target_detection = Detection(
+            label="cola_can", confidence=0.9, bbox=(700.0, 460.0, 780.0, 510.0),
+            camera_id=CAMERA_ID, representative_pixel=(740.0, 510.0),
+        )
+        self.batch = DetectionBatch(
+            camera_id=CAMERA_ID, image_width=1280, image_height=720,
+            detections=[self.target_detection],
+        )
+
+    def _selected(self, landmark_detection=None):
+        return SelectedTarget(
+            detection=self.target_detection,
+            representative_pixel=(740.0, 510.0),
+            selection_score=0.8,
+            landmark_detection=landmark_detection,
+        )
+
+    def test_target_and_anchor_are_both_resolved(self):
+        landmark = Detection(
+            label="bench", confidence=0.8, bbox=(600.0, 400.0, 700.0, 450.0),
+            camera_id=CAMERA_ID,
+        )
+        coords = transform_selected_target(
+            self._selected(landmark), self.batch, INTRINSICS, self.provider
+        )
+
+        self.assertTrue(coords.target.ok)
+        self.assertTrue(coords.anchor.ok)
+        self.assertAlmostEqual(coords.target.point.x, -59.2, places=6)
+        self.assertAlmostEqual(coords.target.point.y, 148.8, places=6)
+        self.assertAlmostEqual(coords.anchor.point.x, -59.92, places=6)
+        self.assertAlmostEqual(coords.anchor.point.y, 149.28, places=6)
+
+    def test_missing_landmark_fails_only_the_anchor(self):
+        coords = transform_selected_target(
+            self._selected(None), self.batch, INTRINSICS, self.provider
+        )
+
+        self.assertTrue(coords.target.ok, "랜드마크가 없어도 대상 좌표는 출력되어야 함.")
+        self.assertFalse(coords.anchor.ok)
+        self.assertIs(coords.anchor.failure, TransformFailure.NO_LANDMARK)
+
+    def test_frame_size_mismatch_is_caught(self):
+        """리사이즈된 프레임에서 나온 픽셀은 K와 기준이 어긋나므로 block."""
+        resized = DetectionBatch(
+            camera_id=CAMERA_ID, image_width=640, image_height=360,
+            detections=[self.target_detection],
+        )
+        coords = transform_selected_target(
+            self._selected(None), resized, INTRINSICS, self.provider
+        )
+
+        self.assertFalse(coords.target.ok)
+        self.assertIs(coords.target.failure, TransformFailure.FRAME_SIZE_MISMATCH)
+
+    def test_unknown_frame_size_is_not_treated_as_mismatch(self):
+        """크기르 모를 경우 block 하면 안됨."""
+        unknown = DetectionBatch(camera_id=CAMERA_ID, detections=[self.target_detection])
+        coords = transform_selected_target(
+            self._selected(None), unknown, INTRINSICS, self.provider
+        )
+        self.assertTrue(coords.target.ok)
+
+    def test_provider_without_extrinsic_reports_the_blocker(self):
+        """extrinsic을 못 구한 상태를 재현."""
+        empty = StaticCameraPoseProvider()
+        coords = transform_selected_target(
+            self._selected(None), self.batch, INTRINSICS, empty
+        )
+
+        self.assertFalse(coords.target.ok)
+        self.assertIs(coords.target.failure, TransformFailure.NO_EXTRINSIC)
+
+    def test_provider_without_ground_height(self):
+        no_ground = StaticCameraPoseProvider(extrinsics={CAMERA_ID: DOWNWARD_CAM})
+        coords = transform_selected_target(
+            self._selected(None), self.batch, INTRINSICS, no_ground
+        )
+
+        self.assertFalse(coords.target.ok)
+        self.assertIs(coords.target.failure, TransformFailure.NO_GROUND_HEIGHT)
+
+    def test_missing_intrinsics(self):
+        coords = transform_selected_target(
+            self._selected(None), self.batch, None, self.provider
+        )
+
+        self.assertFalse(coords.target.ok)
+        self.assertIs(coords.target.failure, TransformFailure.NO_INTRINSICS)
+
+
+if __name__ == "__main__":
+    unittest.main()
