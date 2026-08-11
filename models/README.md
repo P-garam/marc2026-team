@@ -22,6 +22,12 @@ Ultralytics의 모델 준비 절차를 통해 한 번 내려받은 다음, 파�
 재사용하거나, 대상 PC의 CUDA 버전에 맞는 PyTorch를 먼저 설치한 다음 같은 버전의
 Ultralytics를 준비하십시오.
 
+YOLOE에는 `models/mobileclip2_b.ts` 외에도 Python `clip==1.0` 패키지가 필요합니다.
+둘은 서로 다른 의존성입니다. Vision 코드는 실행 중 Ultralytics의 자동 설치를
+비활성화하므로, `clip`이 빠진 환경에서는 GitHub에서 자동으로 내려받지 않고 즉시
+오류를 반환합니다. 검증한 CLIP commit과 wheelhouse 생성·오프라인 설치 절차는
+`docs/vision_cctv_input.md`의 "완전 오프라인 환경 준비"를 따릅니다.
+
 ## 모델 테스트
 
 아래 명령은 저장소 루트에서 실행합니다.
