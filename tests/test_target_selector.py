@@ -2,7 +2,7 @@
 
 import unittest
 from agent.schemas import Detection, DetectionBatch, ParsedCommand, SelectedTarget
-from agent.target_selector.selector import TargetSelector
+from agent.target_selector.selector import TargetSelector, CameraSelection
 
 
 class TestTargetSelector(unittest.TestCase):
@@ -83,6 +83,54 @@ class TestTargetSelector(unittest.TestCase):
         )
         self.assertIsNone(selected)
 
+    def test_relation_scoring(self):
+        # Target is at center x=50, Landmark is at center x=100 -> Target is on the left
+        parsed = ParsedCommand(raw_command="왼쪽", target="person", landmark="bench", relation="left")
+        batch = DetectionBatch(
+            camera_id="cam_01",
+            detections=[
+                Detection(label="bench", confidence=1.0, bbox=(90.0, 10.0, 110.0, 50.0), camera_id="cam_01"),
+                Detection(label="person", confidence=1.0, bbox=(40.0, 10.0, 60.0, 50.0), camera_id="cam_01"), # Left (center 50)
+                Detection(label="person", confidence=1.0, bbox=(140.0, 10.0, 160.0, 50.0), camera_id="cam_01"), # Right (center 150)
+            ]
+        )
+        selected = TargetSelector.select_target(parsed, batch)
+        self.assertIsNotNone(selected)
+        # Should pick the person on the left
+        self.assertEqual(selected.detection.bbox[0], 40.0)
+        self.assertIn("Relation match 'left'(+30)", selected.match_reason)
+
+    def test_select_camera_multi_batch(self):
+        parsed = ParsedCommand(raw_command="사람", target="person", landmark="bench", relation="right")
+        # Cam A: only person
+        batch_a = DetectionBatch(
+            camera_id="cam_A",
+            detections=[Detection(label="person", confidence=0.9, bbox=(10.0, 10.0, 50.0, 50.0), camera_id="cam_A")]
+        )
+        # Cam B: person and bench, but left relation (mismatch)
+        batch_b = DetectionBatch(
+            camera_id="cam_B",
+            detections=[
+                Detection(label="bench", confidence=0.9, bbox=(100.0, 10.0, 150.0, 50.0), camera_id="cam_B"),
+                Detection(label="person", confidence=0.9, bbox=(10.0, 10.0, 50.0, 50.0), camera_id="cam_B") # Left
+            ]
+        )
+        # Cam C: person and bench, right relation (match)
+        batch_c = DetectionBatch(
+            camera_id="cam_C",
+            detections=[
+                Detection(label="bench", confidence=0.9, bbox=(10.0, 10.0, 50.0, 50.0), camera_id="cam_C"),
+                Detection(label="person", confidence=0.9, bbox=(100.0, 10.0, 150.0, 50.0), camera_id="cam_C") # Right
+            ]
+        )
+        
+        selected_cam = TargetSelector.select_camera(parsed, [batch_a, batch_b, batch_c])
+        self.assertIsNotNone(selected_cam)
+        self.assertIsInstance(selected_cam, CameraSelection)
+        self.assertEqual(selected_cam.camera_id, "cam_C")
+        self.assertEqual(selected_cam.detection_batch.camera_id, "cam_C")
+        self.assertIn("Relation match 'right'(+30)", selected_cam.reason)
 
 if __name__ == "__main__":
     unittest.main()
+
