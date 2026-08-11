@@ -100,6 +100,41 @@ class TestTargetSelector(unittest.TestCase):
         self.assertEqual(selected.detection.bbox[0], 40.0)
         self.assertIn("Relation match 'left'(+30)", selected.match_reason)
 
+    def test_relation_near_scoring(self):
+        parsed = ParsedCommand(raw_command="가까운", target="person", landmark="bench", relation="near")
+        # bench is 20x40. max dimension is 40. threshold is 40 * 2 = 80.
+        # bench center is (100, 30).
+        batch = DetectionBatch(
+            camera_id="cam_01",
+            detections=[
+                Detection(label="bench", confidence=1.0, bbox=(90.0, 10.0, 110.0, 50.0), camera_id="cam_01"),
+                Detection(label="person", confidence=1.0, bbox=(90.0, 60.0, 110.0, 100.0), camera_id="cam_01"), # center (100, 80). dist = 50 <= 80 (near)
+                Detection(label="person", confidence=1.0, bbox=(200.0, 10.0, 220.0, 50.0), camera_id="cam_01"), # center (210, 30). dist = 110 > 80 (not near)
+            ]
+        )
+        selected = TargetSelector.select_target(parsed, batch)
+        self.assertIsNotNone(selected)
+        self.assertEqual(selected.detection.bbox[1], 60.0)  # Near person chosen
+        self.assertIn("Relation match 'near'(+30)", selected.match_reason)
+
+    def test_select_target_no_landmark(self):
+        parsed = ParsedCommand(
+            raw_command="사람을 찾아라",
+            target="person"
+        )
+        batch = DetectionBatch(
+            camera_id="cam_01",
+            detections=[
+                Detection(label="car", confidence=0.9, bbox=(10.0, 10.0, 50.0, 50.0), camera_id="cam_01"),
+                Detection(label="person", confidence=0.88, bbox=(100.0, 120.0, 250.0, 420.0), camera_id="cam_01")
+            ]
+        )
+        selected = TargetSelector.select_target(parsed, batch)
+        self.assertIsNotNone(selected)
+        self.assertEqual(selected.detection.label, "person")
+        self.assertNotIn("Proximity", selected.match_reason)
+        self.assertNotIn("Relation", selected.match_reason)
+
     def test_select_camera_multi_batch(self):
         parsed = ParsedCommand(raw_command="사람", target="person", landmark="bench", relation="right")
         # Cam A: only person
