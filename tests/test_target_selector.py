@@ -135,6 +135,22 @@ class TestTargetSelector(unittest.TestCase):
         self.assertNotIn("Proximity", selected.match_reason)
         self.assertNotIn("Relation", selected.match_reason)
 
+    def test_unsupported_relation_scoring(self):
+        parsed = ParsedCommand(raw_command="앞에 있는", target="person", landmark="bench", relation="front")
+        batch = DetectionBatch(
+            camera_id="cam_01",
+            detections=[
+                Detection(label="bench", confidence=1.0, bbox=(90.0, 10.0, 110.0, 50.0), camera_id="cam_01"),
+                Detection(label="person", confidence=1.0, bbox=(90.0, 60.0, 110.0, 100.0), camera_id="cam_01")
+            ]
+        )
+        selected = TargetSelector.select_target(parsed, batch)
+        self.assertIsNotNone(selected)
+        # Should not have Relation mismatch or match, no penalty applied
+        self.assertNotIn("Relation mismatch", selected.match_reason)
+        self.assertNotIn("Relation match", selected.match_reason)
+        self.assertIn("Proximity to 'bench'(+45)", selected.match_reason)
+
     def test_select_camera_multi_batch(self):
         parsed = ParsedCommand(raw_command="사람", target="person", landmark="bench", relation="right")
         # Cam A: only person

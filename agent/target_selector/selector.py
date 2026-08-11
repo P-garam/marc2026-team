@@ -24,8 +24,8 @@ class TargetSelector:
     """Advanced scoring and selection algorithm for Stage 1 grounding."""
 
     @classmethod
-    def check_relation(cls, target_bbox: Tuple[float, float, float, float], landmark_bbox: Tuple[float, float, float, float], relation: str) -> bool:
-        """Check if target and landmark satisfy the given relation based on 2D bounding boxes."""
+    def check_relation(cls, target_bbox: Tuple[float, float, float, float], landmark_bbox: Tuple[float, float, float, float], relation: str) -> Optional[bool]:
+        """Check if target and landmark satisfy the given relation based on 2D bounding boxes. Returns None if relation is unsupported."""
         tx_min, ty_min, tx_max, ty_max = target_bbox
         lx_min, ly_min, lx_max, ly_max = landmark_bbox
         
@@ -51,7 +51,7 @@ class TargetSelector:
             threshold = max(l_width, l_height) * 2.0
             return dist <= threshold
             
-        return False
+        return None
 
     @classmethod
     def score_pair(
@@ -94,10 +94,11 @@ class TargetSelector:
                 reasons.append(f"Proximity to '{desired_landmark}'(+45)")
                 
                 if parsed_command.relation:
-                    if cls.check_relation(target_cand.bbox, landmark_cand.bbox, parsed_command.relation):
+                    rel_match = cls.check_relation(target_cand.bbox, landmark_cand.bbox, parsed_command.relation)
+                    if rel_match is True:
                         score += 30.0
                         reasons.append(f"Relation match '{parsed_command.relation}'(+30)")
-                    else:
+                    elif rel_match is False:
                         score -= 20.0
                         reasons.append(f"Relation mismatch '{parsed_command.relation}'(-20)")
                         
