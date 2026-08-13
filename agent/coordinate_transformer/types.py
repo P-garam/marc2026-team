@@ -175,10 +175,18 @@ class CoordSource(Enum):
     """대표 픽셀 역투영 성공. fallback 아님."""
 
     BBOX_BOTTOM = "bbox_bottom"
-    """fallback level 2 : 대표 픽셀이 실패해 bbox 바닥 중앙으로 재시도한 값."""
+    """chain 진입 전 재시도 : 대표 픽셀이 실패해 bbox 바닥 중앙으로 다시 뽑은 값.
+
+    Issue #15 §4에는 없는 CT 자체 추가분임. 
+    물체별 정보를 쓰는 유일한 fallback이라 level 1보다 정확함. PR 참고사항으로 공유 후 합의 예정.
+    """
 
     OTHER_SIDE = "other_side"
     """fallback level 1 : 반대쪽(target<->anchor) 좌표를 복사한 값."""
+
+    IMAGE_BOTTOM = "image_bottom"
+    """fallback level 2 : 이미지 하단 중앙 픽셀을 지면에 투영한 값.
+    """
 
     CAMERA_NADIR = "camera_nadir"
     """fallback level 3 : 카메라 바로 아래 지면점. 오차 수십 m."""

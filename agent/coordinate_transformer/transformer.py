@@ -181,11 +181,24 @@ def _both_sides_failed(
 
 
 def _retry_pixel(detection: Optional[Detection]) -> Optional[Pixel]:
-    """fallback level 2용 재시도 픽셀.
+    """chain 진입 전 재시도 픽셀. bbox 바닥 중앙.
     """
     if detection is None:
         return None
     return bottom_center_of(detection.bbox)
+
+
+def _image_bottom_center(
+    batch: DetectionBatch,
+    intrinsics: CameraIntrinsics,
+) -> Optional[Pixel]:
+    """이미지 전체의 하단 중앙 픽셀. fallback level 2용.
+    """
+    width = batch.image_width if batch.image_width is not None else intrinsics.width
+    height = batch.image_height if batch.image_height is not None else intrinsics.height
+    if width is None or height is None:
+        return None
+    return (width / 2.0, float(height))
 
 
 def _resolve_one_side(
@@ -195,7 +208,7 @@ def _resolve_one_side(
     extrinsic: CameraExtrinsic,
     ground_height: float,
 ) -> SubmissionCoord:
-    """좌표 한쪽의 제출값을 결정. fallback level 2까지만 담당.
+    """좌표 한쪽의 제출값을 결정. bbox 재시도까지만 담당.
     """
     if result.ok:
         return SubmissionCoord(point=result.point, source=CoordSource.DIRECT)
@@ -250,7 +263,7 @@ def transform_selected_target(
     else:
         anchor = TransformResult.failed(TransformFailure.LANDMARK_NOT_REQUIRED)
 
-    # fallback level 2 : 각자 자기 bbox로 재시도.
+    # chain 진입 전 : 각자 자기 bbox로 재시도.
     target_submission = _resolve_one_side(
         target, selected.detection, intrinsics, extrinsic, ground_height
     )
@@ -268,7 +281,21 @@ def transform_selected_target(
             point=target_submission.point, source=CoordSource.OTHER_SIDE
         )
 
-    # fallback level 3 : 양쪽 다 비었으면 카메라 바로 아래 지면점.
+    # fallback level 2 : 양쪽 다 비었고 재료가 있으면 이미지 하단 중앙을 지면에 투영.
+    if target_submission.point is None:
+        pixel = _image_bottom_center(batch, intrinsics)
+        if pixel is not None:
+            projected = pixel_to_world(pixel, intrinsics, extrinsic, ground_height)
+            if projected.ok:
+                both = SubmissionCoord(
+                    point=projected.point, source=CoordSource.IMAGE_BOTTOM
+                )
+                target_submission = both
+                anchor_submission = both
+
+    # fallback level 3 : level 2도 못 쓰면 카메라 바로 아래 지면점.
+    # 여기까지 왔을 때 level 4(None)는 안 나옴.
+    # extrinsic, ground_height가 확보된 경로이므로 nadir는 항상 계산됨.
     if target_submission.point is None:
         nadir = _camera_nadir(extrinsic, ground_height)
         both = (

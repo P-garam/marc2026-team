@@ -424,9 +424,9 @@ class TestTransformSelectedTarget(unittest.TestCase):
 class TestSubmissionFallbackChain(unittest.TestCase):
     """제출 좌표 fallback chain (graceful degradation).
 
-    실행 순서 :
-    level 2 자기 bbox 재시도 -> level 1 반대쪽 복사 -> level 3 카메라 바로 아래
-    -> level 4 None.
+    Issue #15 4절 기준. 실행 순서 :
+    (chain 전) 자기 bbox 재시도 -> level 1 반대쪽 복사 -> level 2 이미지 하단 중앙
+    -> level 3 카메라 바로 아래 -> level 4 None.
 
     핵심 불변조건: 어떤 경로로도 [0, 0, 0]은 나오지 않음.
     """
@@ -467,8 +467,11 @@ class TestSubmissionFallbackChain(unittest.TestCase):
         self.assertFalse(coords.target_submission.is_fallback)
         self.assertEqual(coords.target_coord_for_submission(), [-59.2, 148.8, GROUND_Z])
 
-    def test_fallback_level_2_retries_with_bbox_bottom_when_representative_pixel_fails(self):
-        """vision이 준 대표 픽셀이 하늘을 가리켜도 bbox 바닥으로 계산."""
+    def test_per_side_retry_uses_bbox_bottom_when_representative_pixel_fails(self):
+        """vision이 준 대표 픽셀이 하늘을 가리켜도 bbox 바닥으로 계산.
+
+        Issue #15 §4에 없는 CT 자체 추가분. chain 진입 전에 먼저 시도.
+        """
         detection = Detection(
             label="person", confidence=0.9,
             bbox=(600.0, 200.0, 700.0, 500.0),
@@ -514,8 +517,36 @@ class TestSubmissionFallbackChain(unittest.TestCase):
         self.assertIsNotNone(coords.anchor_coord_for_submission())
         self.assertIs(coords.anchor_submission.source, CoordSource.OTHER_SIDE)
 
-    def test_fallback_level_3_falls_back_to_the_ground_point_below_the_camera(self):
-        """대표 픽셀과 bbox 바닥도 전부 하늘을 향하면 카메라 바로 아래로 계산."""
+    def test_fallback_level_1_copies_anchor_to_target_when_only_anchor_succeeds(self):
+        """복사는 양방향이어야 함. anchor -> target 방향."""
+        target_detection = Detection(
+            label="person", confidence=0.9,
+            bbox=(600.0, 100.0, 700.0, 300.0),   # 전부 화면 위쪽 = 하늘
+            camera_id=CAMERA_ID, representative_pixel=(650.0, 260.0),
+        )
+        landmark_detection = Detection(
+            label="bench", confidence=0.8,
+            bbox=(600.0, 400.0, 700.0, 500.0),   # 화면 아래쪽 = 지면과 만남
+            camera_id=CAMERA_ID,
+        )
+        coords = self._run(
+            target_detection, self.horizontal,
+            landmark_detection=landmark_detection, landmark="bench",
+        )
+
+        self.assertFalse(coords.target.ok)
+        self.assertTrue(coords.anchor.ok)
+        self.assertIs(coords.target_submission.source, CoordSource.OTHER_SIDE)
+        self.assertEqual(
+            coords.target_coord_for_submission(),
+            coords.anchor_coord_for_submission(),
+        )
+
+    def test_fallback_level_2_projects_the_image_bottom_center(self):
+        """둘 다 실패했지만 재료가 있으면 이미지 하단 중앙을 지면에 투영.
+
+        물체 정보가 아니라 이 카메라가 보는 지면 중 가장 가까운 지점임.
+        """
         detection = Detection(
             label="person", confidence=0.9,
             bbox=(600.0, 100.0, 700.0, 300.0),   # bbox 전체가 화면 위쪽
@@ -523,6 +554,30 @@ class TestSubmissionFallbackChain(unittest.TestCase):
             representative_pixel=(650.0, 260.0),
         )
         coords = self._run(detection, self.horizontal)
+
+        self.assertFalse(coords.target.ok)
+        self.assertIs(coords.target_submission.source, CoordSource.IMAGE_BOTTOM)
+
+        # 픽셀 (640, 720) -> 광선 (1, 0, -0.36) -> t = 3.5/0.36
+        coord = coords.target_coord_for_submission()
+        self.assertAlmostEqual(coord[0], 3.5 / 0.36, places=6)
+        self.assertAlmostEqual(coord[1], 0.0, places=6)
+        self.assertAlmostEqual(coord[2], GROUND_Z, places=6)
+        self.assertEqual(coords.anchor_coord_for_submission(), coord)
+
+    def test_fallback_level_3_applies_when_image_size_is_unknown(self):
+        """이미지 크기를 모르면 level 2를 못 쓰므로 카메라 바로 아래로 내려감."""
+        no_size = CameraIntrinsics(fx=1000.0, fy=1000.0, cx=640.0, cy=360.0)
+        detection = Detection(
+            label="person", confidence=0.9,
+            bbox=(600.0, 100.0, 700.0, 300.0),
+            camera_id=CAMERA_ID, representative_pixel=(650.0, 260.0),
+        )
+        batch = DetectionBatch(camera_id=CAMERA_ID, detections=[detection])
+        selected = SelectedTarget(
+            detection=detection, representative_pixel=(650.0, 260.0), selection_score=0.8,
+        )
+        coords = transform_selected_target(selected, batch, no_size, self.horizontal)
 
         self.assertFalse(coords.target.ok)
         self.assertIs(coords.target_submission.source, CoordSource.CAMERA_NADIR)
