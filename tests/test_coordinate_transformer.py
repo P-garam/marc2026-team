@@ -262,12 +262,13 @@ class TestTransformSelectedTarget(unittest.TestCase):
             detections=[self.target_detection],
         )
 
-    def _selected(self, landmark_detection=None):
+    def _selected(self, landmark_detection=None, landmark=None):
         return SelectedTarget(
             detection=self.target_detection,
             representative_pixel=(740.0, 510.0),
             selection_score=0.8,
             landmark_detection=landmark_detection,
+            landmark=landmark,
         )
 
     def test_target_and_anchor_are_both_resolved(self):
@@ -293,7 +294,43 @@ class TestTransformSelectedTarget(unittest.TestCase):
 
         self.assertTrue(coords.target.ok, "랜드마크가 없어도 대상 좌표는 출력되어야 함.")
         self.assertFalse(coords.anchor.ok)
-        self.assertIs(coords.anchor.failure, TransformFailure.NO_LANDMARK)
+
+    def test_command_without_landmark_reports_not_required(self):
+        """'쓰러진 사람을 찾아라' — 명령에 랜드마크가 없음. 실패가 아니라 계산 대상이 없는 것."""
+        coords = transform_selected_target(
+            self._selected(landmark_detection=None, landmark=None),
+            self.batch, INTRINSICS, self.provider,
+        )
+
+        self.assertIs(coords.anchor.failure, TransformFailure.LANDMARK_NOT_REQUIRED)
+
+    def test_command_with_undetected_landmark_reports_not_detected(self):
+        """'벤치 왼쪽의 사람' — 랜드마크 이름은 있는데 이 프레임에서 벤치가 안 잡힘."""
+        coords = transform_selected_target(
+            self._selected(landmark_detection=None, landmark="bench"),
+            self.batch, INTRINSICS, self.provider,
+        )
+
+        self.assertIs(coords.anchor.failure, TransformFailure.LANDMARK_NOT_DETECTED)
+
+    def test_two_landmark_absence_causes_are_distinguished(self):
+        """두 사유가 같은 값으로 뭉개지면 로그로 원인을 가릴 수 없다."""
+        no_name = transform_selected_target(
+            self._selected(landmark_detection=None, landmark=None),
+            self.batch, INTRINSICS, self.provider,
+        )
+        undetected = transform_selected_target(
+            self._selected(landmark_detection=None, landmark="bench"),
+            self.batch, INTRINSICS, self.provider,
+        )
+
+        self.assertIsNot(no_name.anchor.failure, undetected.anchor.failure)
+        for coords in (no_name, undetected):
+            self.assertIsNot(
+                coords.anchor.failure,
+                TransformFailure.NO_LANDMARK,
+                "NO_LANDMARK는 deprecated. CT는 더 이상 반환하지 않는다.",
+            )
 
     def test_frame_size_mismatch_is_caught(self):
         """리사이즈된 프레임에서 나온 픽셀은 K와 기준이 어긋나므로 block."""

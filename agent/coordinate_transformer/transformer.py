@@ -173,14 +173,20 @@ def transform_selected_target(
         selected.representative_pixel, intrinsics, extrinsic, ground_height
     )
 
-    if selected.landmark_detection is None:
-        anchor = TransformResult.failed(TransformFailure.NO_LANDMARK)
-    else:
+    # anchor가 없는 이유는 두 가지이고 성격이 정반대다.
+    #   - 명령에 랜드마크 이름이 있는데 탐지가 없음 -> 우리 쪽 탐지 실패
+    #   - 명령에 랜드마크 이름 자체가 없음          -> 정상. 계산할 대상이 없을 뿐
+    # 폴백 정책과 로그 해석이 갈리므로 한 값으로 뭉치지 않는다.
+    if selected.landmark_detection is not None:
         anchor = pixel_to_world(
             representative_pixel_of(selected.landmark_detection),
             intrinsics,
             extrinsic,
             ground_height,
         )
+    elif selected.landmark:
+        anchor = TransformResult.failed(TransformFailure.LANDMARK_NOT_DETECTED)
+    else:
+        anchor = TransformResult.failed(TransformFailure.LANDMARK_NOT_REQUIRED)
 
     return GroundingCoords(target=target, anchor=anchor)
