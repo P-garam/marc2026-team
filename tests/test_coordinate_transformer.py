@@ -7,10 +7,14 @@
 
 import math
 import unittest
+from types import SimpleNamespace
 
 from agent.coordinate_transformer.camera_pose_provider import (
+    CameraPoseProvider,
+    RuntimeCameraPoseProvider,
     StaticCameraPoseProvider,
     make_mock_pose_provider,
+    quaternion_to_rotation_matrix,
 )
 from agent.coordinate_transformer.transformer import (
     bottom_center_of,
@@ -639,8 +643,187 @@ class TestSubmissionFallbackChain(unittest.TestCase):
                     self.assertNotEqual(coord, [0.0, 0.0, 0.0])
 
 
+def _fake_tf(position, quaternion):
+    """geometry_msgs/TransformStamped Mock 코드. ROS 없이 구조만 맞춤."""
+    x, y, z = position
+    qx, qy, qz, qw = quaternion
+    return SimpleNamespace(
+        transform=SimpleNamespace(
+            translation=SimpleNamespace(x=x, y=y, z=z),
+            rotation=SimpleNamespace(x=qx, y=qy, z=qz, w=qw),
+        )
+    )
+
+
+class _FakeTfBuffer:
+    """tf2_ros.Buffer Mock 코드. lookup 인자를 기록."""
+
+    def __init__(self, transforms=None, raises=None):
+        self._transforms = transforms or {}
+        self._raises = raises
+        self.calls = []
+
+    def lookup_transform(self, target_frame, source_frame, time):
+        self.calls.append((target_frame, source_frame))
+        if self._raises is not None:
+            raise self._raises
+        if source_frame not in self._transforms:
+            raise LookupError(f'frame "{source_frame}" does not exist')
+        return self._transforms[source_frame]
+
+
+class _FakeClient:
+    """MARCClient 중 CT가 쓰는 함수 하나만."""
+
+    def __init__(self, ground_heights=None):
+        self._ground_heights = ground_heights or {}
+        self.calls = []
+
+    def get_cctv_ground_height(self, camera_id):
+        self.calls.append(camera_id)
+        return self._ground_heights.get(camera_id)
+
+
+# TF가 보내올 값. X축 180도 회전 = 똑바로 아래를 내려다보는 optical 자세.
+# 이 쿼터니언이 DOWNWARD_CAM 행렬과 같아야 mock 경로와 런타임 경로가 일치.
+DOWNWARD_QUAT = (1.0, 0.0, 0.0, 0.0)   # (x, y, z, w)
+
+
+class TestQuaternionToRotationMatrix(unittest.TestCase):
+    """쿼터니언(4) -> 회전행렬(9). 순수 산술이라 ROS 없이 전부 검증 가능."""
+
+    def test_identity_quaternion_gives_the_identity_matrix(self):
+        """축 뒤집기가 들어가면 여기서 걸림."""
+        matrix = quaternion_to_rotation_matrix(x=0.0, y=0.0, z=0.0, w=1.0)
+
+        self.assertEqual(matrix, (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0))
+
+    def test_x_axis_180_matches_the_verified_downward_camera(self):
+        matrix = quaternion_to_rotation_matrix(
+            x=DOWNWARD_QUAT[0], y=DOWNWARD_QUAT[1],
+            z=DOWNWARD_QUAT[2], w=DOWNWARD_QUAT[3],
+        )
+
+        for actual, expected in zip(matrix, DOWNWARD_CAM.rotation_cam_to_world):
+            self.assertAlmostEqual(actual, expected, places=12)
+
+    def test_non_unit_quaternion_is_normalized(self):
+        """부동소수점 누적으로 크기가 1을 벗어나도 축척이 섞이면 안 됨."""
+        matrix = quaternion_to_rotation_matrix(x=0.0, y=0.0, z=0.0, w=2.0)
+
+        self.assertEqual(matrix, (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0))
+
+    def test_rotation_preserves_length(self):
+        """회전행렬이면 벡터 길이를 바꾸지 않음."""
+        matrix = quaternion_to_rotation_matrix(x=0.3, y=-0.2, z=0.5, w=0.79)
+        extrinsic = CameraExtrinsic(position_world=(0.0, 0.0, 0.0), rotation_cam_to_world=matrix)
+
+        rotated = extrinsic.rotate_to_world((1.0, 2.0, -3.0))
+
+        self.assertAlmostEqual(math.sqrt(sum(v * v for v in rotated)), math.sqrt(14.0), places=9)
+
+    def test_zero_quaternion_returns_none(self):
+        self.assertIsNone(quaternion_to_rotation_matrix(x=0.0, y=0.0, z=0.0, w=0.0))
+
+    def test_components_are_keyword_only(self):
+        """(x,y,z,w)와 (w,x,y,z) 순서 혼동을 언어 차원에서 막음."""
+        with self.assertRaises(TypeError):
+            quaternion_to_rotation_matrix(1.0, 0.0, 0.0, 0.0)
+
+
+class TestRuntimeCameraPoseProvider(unittest.TestCase):
+    """MARC 2026.R01 런타임 provider. tf buffer / client를 가짜로 주입해 검증."""
+
+    def setUp(self):
+        self.tf_buffer = _FakeTfBuffer(
+            transforms={CAMERA_ID: _fake_tf((-60.0, 150.0, 24.5), DOWNWARD_QUAT)}
+        )
+        self.client = _FakeClient(ground_heights={CAMERA_ID: GROUND_Z})
+        self.provider = RuntimeCameraPoseProvider(
+            tf_buffer=self.tf_buffer,
+            client=self.client,
+            time_factory=lambda: None,   # rclpy.time.Time() 대신
+        )
+
+    def test_satisfies_the_protocol(self):
+        self.assertIsInstance(self.provider, CameraPoseProvider)
+
+    def test_camera_id_is_used_as_the_tf_frame_name(self):
+        """R01 : TF 프레임 이름 = camera_id 자체."""
+        self.provider.get_extrinsic(CAMERA_ID)
+
+        _target, source = self.tf_buffer.calls[0]
+        self.assertEqual(source, CAMERA_ID)
+
+    def test_lookup_direction_is_camera_to_world(self):
+        """lookup_transform(world, camera_id)여야 rotation_cam_to_world가 나옴.
+
+        인자를 뒤집으면 역방향 변환이 오기 때문임.
+        """
+        self.provider.get_extrinsic(CAMERA_ID)
+
+        self.assertEqual(self.tf_buffer.calls, [("world", CAMERA_ID)])
+
+    def test_extrinsic_carries_translation_and_rotation(self):
+        extrinsic = self.provider.get_extrinsic(CAMERA_ID)
+
+        self.assertEqual(extrinsic.position_world, (-60.0, 150.0, 24.5))
+        for actual, expected in zip(
+            extrinsic.rotation_cam_to_world, DOWNWARD_CAM.rotation_cam_to_world
+        ):
+            self.assertAlmostEqual(actual, expected, places=12)
+
+    def test_unknown_frame_becomes_none_instead_of_raising(self):
+        """tf2 예외가 파이프라인 밖으로 새어나가면 안 됨."""
+        self.assertIsNone(self.provider.get_extrinsic("rig_9_z"))
+
+    def test_lookup_exception_becomes_none(self):
+        broken = RuntimeCameraPoseProvider(
+            tf_buffer=_FakeTfBuffer(raises=RuntimeError("tf tree not connected")),
+            client=self.client,
+            time_factory=lambda: None,
+        )
+        self.assertIsNone(broken.get_extrinsic(CAMERA_ID))
+
+    def test_ground_height_delegates_to_the_sdk(self):
+        """R01의 get_cctv_ground_height()에 그대로 위임."""
+        self.assertEqual(self.provider.get_ground_height(CAMERA_ID), GROUND_Z)
+        self.assertEqual(self.client.calls, [CAMERA_ID])
+
+    def test_unknown_camera_ground_height_is_none(self):
+        self.assertIsNone(self.provider.get_ground_height("rig_9_z"))
+
+    def test_optical_convention_reproduces_the_hand_calculated_example(self):
+        """
+        TF 쿼터니언 -> 회전행렬 -> 광선 -> 지면 교차까지 한 번에 통과.
+        """
+        detection = Detection(
+            label="cola_can", confidence=0.9, bbox=(700.0, 460.0, 780.0, 510.0),
+            camera_id=CAMERA_ID, representative_pixel=(740.0, 510.0),
+        )
+        batch = DetectionBatch(
+            camera_id=CAMERA_ID, image_width=1280, image_height=720, detections=[detection],
+        )
+        selected = SelectedTarget(
+            detection=detection, representative_pixel=(740.0, 510.0), selection_score=0.8,
+        )
+
+        coords = transform_selected_target(selected, batch, INTRINSICS, self.provider)
+
+        self.assertTrue(coords.target.ok)
+        self.assertAlmostEqual(coords.target.point.x, -59.2, places=9)
+        self.assertAlmostEqual(coords.target.point.y, 148.8, places=9)
+        self.assertAlmostEqual(coords.target.point.z, GROUND_Z, places=9)
+
+    def test_module_imports_without_ros(self):
+        import agent.coordinate_transformer.camera_pose_provider as module
+
+        self.assertFalse(hasattr(module, "rclpy"))
+        self.assertFalse(hasattr(module, "tf2_ros"))
+
+
 class TestPublicApi(unittest.TestCase):
-    """패키지 루트로 11개 항목 공개
+    """패키지 루트로 12개 항목 공개
     """
 
     def test_all_public_names_import_from_package_root(self):
@@ -655,6 +838,7 @@ class TestPublicApi(unittest.TestCase):
             WorldPoint,
             intrinsics_from_camera_info,
             make_mock_pose_provider,
+            make_runtime_pose_provider,
             transform_selected_target,
         )
 
@@ -667,7 +851,8 @@ class TestPublicApi(unittest.TestCase):
                 "GroundingCoords", "SubmissionCoord", "CoordSource",
                 "TransformResult", "TransformFailure", "WorldPoint",
                 "transform_selected_target", "intrinsics_from_camera_info",
-                "CameraPoseProvider", "CameraIntrinsics", "make_mock_pose_provider",
+                "CameraPoseProvider", "CameraIntrinsics",
+                "make_mock_pose_provider", "make_runtime_pose_provider",
             ]),
         )
 
@@ -675,7 +860,11 @@ class TestPublicApi(unittest.TestCase):
         """비공개 항목"""
         import agent.coordinate_transformer as ct
 
-        for name in ("CameraExtrinsic", "Vec3", "Mat3", "StaticCameraPoseProvider"):
+        for name in (
+            "CameraExtrinsic", "Vec3", "Mat3",
+            "StaticCameraPoseProvider", "RuntimeCameraPoseProvider",
+            "quaternion_to_rotation_matrix",
+        ):
             self.assertNotIn(name, ct.__all__)
 
     def test_contract_types_reject_positional_arguments(self):
