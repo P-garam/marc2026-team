@@ -5,7 +5,9 @@ from agent.coordinate_transformer.camera_pose_provider import (
 from agent.coordinate_transformer.transformer import transform_selected_target
 from agent.coordinate_transformer.types import (
     CameraIntrinsics,
+    CoordSource,
     GroundingCoords,
+    SubmissionCoord,
     TransformFailure,
     TransformResult,
     WorldPoint,
@@ -15,6 +17,8 @@ from agent.coordinate_transformer.types import (
 __all__ = [
     # result_builder
     "GroundingCoords",
+    "SubmissionCoord",
+    "CoordSource",
     "TransformResult",
     "TransformFailure",
     "WorldPoint",

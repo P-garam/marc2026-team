@@ -24,6 +24,7 @@ from agent.coordinate_transformer.transformer import (
 from agent.coordinate_transformer.types import (
     CameraExtrinsic,
     CameraIntrinsics,
+    CoordSource,
     TransformFailure,
     WorldPoint,
 )
@@ -420,15 +421,180 @@ class TestTransformSelectedTarget(unittest.TestCase):
         self.assertIs(coords.target.failure, TransformFailure.NO_INTRINSICS)
 
 
-class TestPublicApi(unittest.TestCase):
-    """패키지 루트로 9개 항목 공개
+class TestSubmissionFallbackChain(unittest.TestCase):
+    """제출 좌표 fallback chain (graceful degradation).
+
+    실행 순서 :
+    level 2 자기 bbox 재시도 -> level 1 반대쪽 복사 -> level 3 카메라 바로 아래
+    -> level 4 None.
+
+    핵심 불변조건: 어떤 경로로도 [0, 0, 0]은 나오지 않음.
     """
 
-    def test_all_nine_names_import_from_package_root(self):
+    def setUp(self):
+        self.down = StaticCameraPoseProvider(
+            extrinsics={CAMERA_ID: DOWNWARD_CAM},
+            ground_heights={CAMERA_ID: GROUND_Z},
+        )
+        # 수평 카메라는 화면 위쪽 픽셀이 하늘을 향해 지면과 만나지 않음.
+        self.horizontal = StaticCameraPoseProvider(
+            extrinsics={CAMERA_ID: HORIZONTAL_CAM},
+            ground_heights={CAMERA_ID: GROUND_Z},
+        )
+
+    def _run(self, detection, provider, landmark_detection=None, landmark=None):
+        batch = DetectionBatch(
+            camera_id=CAMERA_ID, image_width=1280, image_height=720,
+            detections=[detection],
+        )
+        selected = SelectedTarget(
+            detection=detection,
+            representative_pixel=detection.representative_pixel,
+            selection_score=0.8,
+            landmark_detection=landmark_detection,
+            landmark=landmark,
+        )
+        return transform_selected_target(selected, batch, INTRINSICS, provider)
+
+    def test_success_is_marked_direct_and_not_a_fallback(self):
+        detection = Detection(
+            label="cola_can", confidence=0.9, bbox=(700.0, 460.0, 780.0, 510.0),
+            camera_id=CAMERA_ID, representative_pixel=(740.0, 510.0),
+        )
+        coords = self._run(detection, self.down)
+
+        self.assertIs(coords.target_submission.source, CoordSource.DIRECT)
+        self.assertFalse(coords.target_submission.is_fallback)
+        self.assertEqual(coords.target_coord_for_submission(), [-59.2, 148.8, GROUND_Z])
+
+    def test_fallback_level_2_retries_with_bbox_bottom_when_representative_pixel_fails(self):
+        """vision이 준 대표 픽셀이 하늘을 가리켜도 bbox 바닥으로 계산."""
+        detection = Detection(
+            label="person", confidence=0.9,
+            bbox=(600.0, 200.0, 700.0, 500.0),
+            camera_id=CAMERA_ID,
+            representative_pixel=(650.0, 260.0),  # 하늘
+        )
+        coords = self._run(detection, self.horizontal)
+
+        self.assertIs(coords.target.failure, TransformFailure.INTERSECTION_BEHIND_CAMERA)
+        self.assertIs(coords.target_submission.source, CoordSource.BBOX_BOTTOM)
+
+        coord = coords.target_coord_for_submission()
+        self.assertAlmostEqual(coord[0], 25.0, places=6)
+        self.assertAlmostEqual(coord[1], -0.25, places=6)
+        self.assertAlmostEqual(coord[2], GROUND_Z, places=6)
+
+    def test_fallback_level_1_copies_the_other_side_when_landmark_was_not_detected(self):
+        detection = Detection(
+            label="cola_can", confidence=0.9, bbox=(700.0, 460.0, 780.0, 510.0),
+            camera_id=CAMERA_ID, representative_pixel=(740.0, 510.0),
+        )
+        coords = self._run(detection, self.down, landmark="bench")
+
+        self.assertIs(coords.anchor.failure, TransformFailure.LANDMARK_NOT_DETECTED)
+        self.assertIs(coords.anchor_submission.source, CoordSource.OTHER_SIDE)
+        self.assertEqual(
+            coords.anchor_coord_for_submission(),
+            coords.target_coord_for_submission(),
+        )
+
+    def test_fallback_level_1_also_fills_anchor_when_command_had_no_landmark(self):
+        """랜드마크가 명령에 없어도 anchor를 비우지 않음.
+
+        비우면 marc_sdk가 [0,0,0]으로 패딩하기에 오류.
+        """
+        detection = Detection(
+            label="cola_can", confidence=0.9, bbox=(700.0, 460.0, 780.0, 510.0),
+            camera_id=CAMERA_ID, representative_pixel=(740.0, 510.0),
+        )
+        coords = self._run(detection, self.down, landmark=None)
+
+        self.assertIs(coords.anchor.failure, TransformFailure.LANDMARK_NOT_REQUIRED)
+        self.assertIsNotNone(coords.anchor_coord_for_submission())
+        self.assertIs(coords.anchor_submission.source, CoordSource.OTHER_SIDE)
+
+    def test_fallback_level_3_falls_back_to_the_ground_point_below_the_camera(self):
+        """대표 픽셀과 bbox 바닥도 전부 하늘을 향하면 카메라 바로 아래로 계산."""
+        detection = Detection(
+            label="person", confidence=0.9,
+            bbox=(600.0, 100.0, 700.0, 300.0),   # bbox 전체가 화면 위쪽
+            camera_id=CAMERA_ID,
+            representative_pixel=(650.0, 260.0),
+        )
+        coords = self._run(detection, self.horizontal)
+
+        self.assertFalse(coords.target.ok)
+        self.assertIs(coords.target_submission.source, CoordSource.CAMERA_NADIR)
+        self.assertEqual(coords.target_coord_for_submission(), [0.0, 0.0, GROUND_Z])
+        self.assertEqual(coords.anchor_coord_for_submission(), [0.0, 0.0, GROUND_Z])
+
+    def test_fallback_level_3_applies_when_intrinsics_are_missing(self):
+        """intrinsics가 없어도 camera pose만 있으면 fallback."""
+        detection = Detection(
+            label="cola_can", confidence=0.9, bbox=(700.0, 460.0, 780.0, 510.0),
+            camera_id=CAMERA_ID, representative_pixel=(740.0, 510.0),
+        )
+        batch = DetectionBatch(
+            camera_id=CAMERA_ID, image_width=1280, image_height=720,
+            detections=[detection],
+        )
+        selected = SelectedTarget(
+            detection=detection, representative_pixel=(740.0, 510.0), selection_score=0.8,
+        )
+        coords = transform_selected_target(selected, batch, None, self.down)
+
+        self.assertIs(coords.target.failure, TransformFailure.NO_INTRINSICS)
+        self.assertIs(coords.target_submission.source, CoordSource.CAMERA_NADIR)
+        self.assertEqual(coords.target_coord_for_submission(), [-60.0, 150.0, GROUND_Z])
+
+    def test_fallback_level_4_returns_none_when_there_is_nothing_to_build_from(self):
+        """camera pose를 모르면 None."""
+        detection = Detection(
+            label="cola_can", confidence=0.9, bbox=(700.0, 460.0, 780.0, 510.0),
+            camera_id=CAMERA_ID, representative_pixel=(740.0, 510.0),
+        )
+        coords = self._run(detection, StaticCameraPoseProvider())
+
+        self.assertIs(coords.target.failure, TransformFailure.NO_EXTRINSIC)
+        self.assertIs(coords.target_submission.source, CoordSource.UNAVAILABLE)
+        self.assertIsNone(coords.target_coord_for_submission())
+        self.assertIsNone(coords.anchor_coord_for_submission())
+
+    def test_no_path_ever_produces_the_origin(self):
+        """[0,0,0] 어떤 실패 경로로도 나오면 안 됨."""
+        detection = Detection(
+            label="person", confidence=0.9, bbox=(600.0, 100.0, 700.0, 300.0),
+            camera_id=CAMERA_ID, representative_pixel=(650.0, 260.0),
+        )
+        providers = [
+            self.down,
+            self.horizontal,
+            StaticCameraPoseProvider(),
+            StaticCameraPoseProvider(extrinsics={CAMERA_ID: DOWNWARD_CAM}),
+        ]
+
+        for provider in providers:
+            for landmark in (None, "bench"):
+                coords = self._run(detection, provider, landmark=landmark)
+                for coord in (
+                    coords.target_coord_for_submission(),
+                    coords.anchor_coord_for_submission(),
+                ):
+                    self.assertNotEqual(coord, [0.0, 0.0, 0.0])
+
+
+class TestPublicApi(unittest.TestCase):
+    """패키지 루트로 11개 항목 공개
+    """
+
+    def test_all_public_names_import_from_package_root(self):
         from agent.coordinate_transformer import (  # noqa: F401
             CameraIntrinsics,
             CameraPoseProvider,
+            CoordSource,
             GroundingCoords,
+            SubmissionCoord,
             TransformFailure,
             TransformResult,
             WorldPoint,
@@ -443,14 +609,15 @@ class TestPublicApi(unittest.TestCase):
         self.assertEqual(
             sorted(ct.__all__),
             sorted([
-                "GroundingCoords", "TransformResult", "TransformFailure", "WorldPoint",
+                "GroundingCoords", "SubmissionCoord", "CoordSource",
+                "TransformResult", "TransformFailure", "WorldPoint",
                 "transform_selected_target", "intrinsics_from_camera_info",
                 "CameraPoseProvider", "CameraIntrinsics", "make_mock_pose_provider",
             ]),
         )
 
     def test_private_types_stay_out_of_dunder_all(self):
-        """비공개로 항목"""
+        """비공개 항목"""
         import agent.coordinate_transformer as ct
 
         for name in ("CameraExtrinsic", "Vec3", "Mat3", "StaticCameraPoseProvider"):
