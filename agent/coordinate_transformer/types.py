@@ -13,9 +13,11 @@ Mat3 = Tuple[float, float, float, float, float, float, float, float, float]
 """3x3 회전행렬을 가로로 : (r00, r01, r02, r10, r11, r12, r20, r21, r22)."""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class CameraIntrinsics:
     """카메라 내부 파라미터.
+
+    kw_only=True
     """
 
     fx: float
@@ -96,6 +98,9 @@ class WorldPoint:
 
 class TransformFailure(Enum):
     """픽셀 좌표계에서 world 좌표계로 변환 실패했을 때의 에러타입.
+
+    로그 / 진단용. 실제 제출 좌표는 `GroundingCoords`의
+    `target_coord_for_submission()` / `anchor_coord_for_submission()`에 있음.
     """
 
     NO_INTRINSICS = "no_intrinsics"
@@ -124,10 +129,22 @@ class TransformFailure(Enum):
     """교차점이 카메라 뒤에 있음. (픽셀이 위(하늘)를 가리킴)"""
 
     NO_LANDMARK = "no_landmark"
-    """`SelectedTarget.landmark_detection`이 None이라 anchor를 계산할 수 없음."""
+    """`SelectedTarget.landmark_detection`이 None이라 anchor를 계산할 수 없음.
+
+    deprecated : CT는 이 값을 더 이상 반환하지 않음.
+    아래 `LANDMARK_NOT_REQUIRED` / `LANDMARK_NOT_DETECTED`로 대체됨.
+    """
+
+    LANDMARK_NOT_REQUIRED = "landmark_not_required"
+    """명령 자체에 랜드마크가 없어 anchor를 계산할 필요가 없음.
+    """
+
+    LANDMARK_NOT_DETECTED = "landmark_not_detected"
+    """명령에는 랜드마크가 있으나 이 프레임에서 탐지되지 않음.
+    """
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class TransformResult:
     """좌표 하나 또는 좌표가 없는 이유. 둘 중 하나만 채워짐."""
 
@@ -147,9 +164,11 @@ class TransformResult:
         return cls(failure=failure)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class GroundingCoords:
     """`GroundingResult` 제출에 필요한 좌표 두 개.
+
+    kw_only=True
     """
 
     target: TransformResult

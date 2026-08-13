@@ -8,7 +8,10 @@
 import math
 import unittest
 
-from agent.coordinate_transformer.camera_pose_provider import StaticCameraPoseProvider
+from agent.coordinate_transformer.camera_pose_provider import (
+    StaticCameraPoseProvider,
+    make_mock_pose_provider,
+)
 from agent.coordinate_transformer.transformer import (
     bottom_center_of,
     intersect_ray_with_plane,
@@ -339,6 +342,132 @@ class TestTransformSelectedTarget(unittest.TestCase):
 
         self.assertFalse(coords.target.ok)
         self.assertIs(coords.target.failure, TransformFailure.NO_INTRINSICS)
+
+
+class TestPublicApi(unittest.TestCase):
+    """패키지 루트로 9개 항목 공개
+    """
+
+    def test_all_nine_names_import_from_package_root(self):
+        from agent.coordinate_transformer import (  # noqa: F401
+            CameraIntrinsics,
+            CameraPoseProvider,
+            GroundingCoords,
+            TransformFailure,
+            TransformResult,
+            WorldPoint,
+            intrinsics_from_camera_info,
+            make_mock_pose_provider,
+            transform_selected_target,
+        )
+
+    def test_dunder_all_lists_exactly_the_public_names(self):
+        import agent.coordinate_transformer as ct
+
+        self.assertEqual(
+            sorted(ct.__all__),
+            sorted([
+                "GroundingCoords", "TransformResult", "TransformFailure", "WorldPoint",
+                "transform_selected_target", "intrinsics_from_camera_info",
+                "CameraPoseProvider", "CameraIntrinsics", "make_mock_pose_provider",
+            ]),
+        )
+
+    def test_private_types_stay_out_of_dunder_all(self):
+        """비공개로 항목"""
+        import agent.coordinate_transformer as ct
+
+        for name in ("CameraExtrinsic", "Vec3", "Mat3", "StaticCameraPoseProvider"):
+            self.assertNotIn(name, ct.__all__)
+
+    def test_contract_types_reject_positional_arguments(self):
+        """kw_only=True."""
+        from agent.coordinate_transformer import (
+            CameraIntrinsics, GroundingCoords, TransformResult,
+        )
+
+        with self.assertRaises(TypeError):
+            CameraIntrinsics(1000.0, 1000.0, 640.0, 360.0)
+
+        with self.assertRaises(TypeError):
+            TransformResult(WorldPoint(x=0.0, y=0.0, z=0.0), None)
+
+        result = TransformResult.failed(TransformFailure.NO_EXTRINSIC)
+        with self.assertRaises(TypeError):
+            GroundingCoords(result, result)
+
+    def test_contract_types_accept_keyword_arguments(self):
+        intrinsics = CameraIntrinsics(fx=1000.0, fy=1000.0, cx=640.0, cy=360.0)
+        self.assertEqual(intrinsics.fx, 1000.0)
+        self.assertEqual(intrinsics.cx, 640.0)
+
+
+class TestMockPoseProvider(unittest.TestCase):
+    """make_mock_pose_provider() : Integration Mock E2E 전용 팩토리.
+    """
+
+    def test_importable_from_package_root(self):
+        from agent.coordinate_transformer import make_mock_pose_provider
+
+        self.assertTrue(callable(make_mock_pose_provider))
+
+    def test_satisfies_the_protocol(self):
+        from agent.coordinate_transformer import CameraPoseProvider
+
+        provider = make_mock_pose_provider(camera_ids=[CAMERA_ID])
+        self.assertIsInstance(provider, CameraPoseProvider)
+
+    def test_single_camera_gets_non_none_pose_and_ground_height(self):
+        provider = make_mock_pose_provider(camera_ids=[CAMERA_ID])
+
+        self.assertIsNotNone(provider.get_extrinsic(CAMERA_ID))
+        self.assertIsNotNone(provider.get_ground_height(CAMERA_ID))
+
+    def test_every_requested_camera_id_resolves(self):
+        camera_ids = ["rig_1_a", "rig_2_b", "rig_3_c"]
+        provider = make_mock_pose_provider(camera_ids=camera_ids)
+
+        for camera_id in camera_ids:
+            self.assertIsNotNone(provider.get_extrinsic(camera_id), camera_id)
+            self.assertIsNotNone(provider.get_ground_height(camera_id), camera_id)
+
+    def test_unknown_camera_id_returns_none(self):
+        provider = make_mock_pose_provider(camera_ids=["rig_1_a"])
+
+        self.assertIsNone(provider.get_extrinsic("rig_9_z"))
+        self.assertIsNone(provider.get_ground_height("rig_9_z"))
+
+    def test_cameras_sit_at_different_places(self):
+        provider = make_mock_pose_provider(camera_ids=["rig_1_a", "rig_2_b"])
+
+        first = provider.get_extrinsic("rig_1_a").position_world
+        second = provider.get_extrinsic("rig_2_b").position_world
+        self.assertNotEqual(first, second)
+
+    def test_layout_does_not_depend_on_input_order(self):
+        forward = make_mock_pose_provider(camera_ids=["rig_1_a", "rig_2_b"])
+        reversed_ = make_mock_pose_provider(camera_ids=["rig_2_b", "rig_1_a"])
+
+        for camera_id in ("rig_1_a", "rig_2_b"):
+            self.assertEqual(
+                forward.get_extrinsic(camera_id),
+                reversed_.get_extrinsic(camera_id),
+                camera_id,
+            )
+
+    def test_produces_a_usable_world_coordinate(self):
+        provider = make_mock_pose_provider(camera_ids=[CAMERA_ID])
+        extrinsic = provider.get_extrinsic(CAMERA_ID)
+        ground_height = provider.get_ground_height(CAMERA_ID)
+
+        result = pixel_to_world(
+            (INTRINSICS.cx, INTRINSICS.cy), INTRINSICS, extrinsic, ground_height
+        )
+
+        self.assertTrue(result.ok)
+        self.assertAlmostEqual(result.point.x, extrinsic.position_world[0], places=6)
+        self.assertAlmostEqual(result.point.y, extrinsic.position_world[1], places=6)
+        self.assertAlmostEqual(result.point.z, ground_height, places=6)
 
 
 if __name__ == "__main__":
