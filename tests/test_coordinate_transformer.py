@@ -245,6 +245,23 @@ class TestRepresentativePixel(unittest.TestCase):
         self.assertEqual(representative_pixel_of(detection), (175.0, 420.0))
 
 
+class _RecordingPoseProvider:
+    """조회 호출을 기록하는 provider."""
+
+    def __init__(self, inner):
+        self._inner = inner
+        self.extrinsic_queries = []
+        self.ground_height_queries = []
+
+    def get_extrinsic(self, camera_id):
+        self.extrinsic_queries.append(camera_id)
+        return self._inner.get_extrinsic(camera_id)
+
+    def get_ground_height(self, camera_id):
+        self.ground_height_queries.append(camera_id)
+        return self._inner.get_ground_height(camera_id)
+
+
 class TestTransformSelectedTarget(unittest.TestCase):
     """파이프라인 연결부. provider는 mock."""
 
@@ -296,7 +313,7 @@ class TestTransformSelectedTarget(unittest.TestCase):
         self.assertFalse(coords.anchor.ok)
 
     def test_command_without_landmark_reports_not_required(self):
-        """'쓰러진 사람을 찾아라' — 명령에 랜드마크가 없음. 실패가 아니라 계산 대상이 없는 것."""
+        """명령에 랜드마크가 없음."""
         coords = transform_selected_target(
             self._selected(landmark_detection=None, landmark=None),
             self.batch, INTRINSICS, self.provider,
@@ -305,7 +322,7 @@ class TestTransformSelectedTarget(unittest.TestCase):
         self.assertIs(coords.anchor.failure, TransformFailure.LANDMARK_NOT_REQUIRED)
 
     def test_command_with_undetected_landmark_reports_not_detected(self):
-        """'벤치 왼쪽의 사람' — 랜드마크 이름은 있는데 이 프레임에서 벤치가 안 잡힘."""
+        """명령에 랜드마크는 존재하나 이 프레임에서 안 잡힘."""
         coords = transform_selected_target(
             self._selected(landmark_detection=None, landmark="bench"),
             self.batch, INTRINSICS, self.provider,
@@ -314,7 +331,6 @@ class TestTransformSelectedTarget(unittest.TestCase):
         self.assertIs(coords.anchor.failure, TransformFailure.LANDMARK_NOT_DETECTED)
 
     def test_two_landmark_absence_causes_are_distinguished(self):
-        """두 사유가 같은 값으로 뭉개지면 로그로 원인을 가릴 수 없다."""
         no_name = transform_selected_target(
             self._selected(landmark_detection=None, landmark=None),
             self.batch, INTRINSICS, self.provider,
@@ -329,8 +345,31 @@ class TestTransformSelectedTarget(unittest.TestCase):
             self.assertIsNot(
                 coords.anchor.failure,
                 TransformFailure.NO_LANDMARK,
-                "NO_LANDMARK는 deprecated. CT는 더 이상 반환하지 않는다.",
+                "NO_LANDMARK는 deprecated. CT는 더 이상 반환하지 않음.",
             )
+
+    def test_pose_is_queried_even_without_intrinsics(self):
+        """intrinsics가 없어도 extrinsic, ground_height는 조회되어야 함.
+        """
+        spy = _RecordingPoseProvider(self.provider)
+        coords = transform_selected_target(self._selected(), self.batch, None, spy)
+
+        self.assertIs(coords.target.failure, TransformFailure.NO_INTRINSICS)
+        self.assertEqual(spy.extrinsic_queries, [CAMERA_ID])
+        self.assertEqual(spy.ground_height_queries, [CAMERA_ID])
+
+    def test_pose_is_queried_even_on_frame_size_mismatch(self):
+        """프레임 크기가 어긋나 픽셀을 못 써도 camera pose는 확보."""
+        resized = DetectionBatch(
+            camera_id=CAMERA_ID, image_width=640, image_height=360,
+            detections=[self.target_detection],
+        )
+        spy = _RecordingPoseProvider(self.provider)
+        coords = transform_selected_target(self._selected(), resized, INTRINSICS, spy)
+
+        self.assertIs(coords.target.failure, TransformFailure.FRAME_SIZE_MISMATCH)
+        self.assertEqual(spy.extrinsic_queries, [CAMERA_ID])
+        self.assertEqual(spy.ground_height_queries, [CAMERA_ID])
 
     def test_frame_size_mismatch_is_caught(self):
         """리사이즈된 프레임에서 나온 픽셀은 K와 기준이 어긋나므로 block."""
@@ -346,7 +385,7 @@ class TestTransformSelectedTarget(unittest.TestCase):
         self.assertIs(coords.target.failure, TransformFailure.FRAME_SIZE_MISMATCH)
 
     def test_unknown_frame_size_is_not_treated_as_mismatch(self):
-        """크기르 모를 경우 block 하면 안됨."""
+        """크기를 모를 경우 block 하면 안됨."""
         unknown = DetectionBatch(camera_id=CAMERA_ID, detections=[self.target_detection])
         coords = transform_selected_target(
             self._selected(None), unknown, INTRINSICS, self.provider

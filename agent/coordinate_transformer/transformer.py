@@ -142,6 +142,13 @@ def _frame_size_matches(batch: DetectionBatch, intrinsics: CameraIntrinsics) -> 
     return True
 
 
+def _both_sides_failed(failure: TransformFailure) -> GroundingCoords:
+    """target과 anchor가 같은 사유로 함께 실패한 결과.
+    """
+    failed = TransformResult.failed(failure)
+    return GroundingCoords(target=failed, anchor=failed)
+
+
 def transform_selected_target(
     selected: SelectedTarget,
     batch: DetectionBatch,
@@ -150,33 +157,27 @@ def transform_selected_target(
 ) -> GroundingCoords:
     """파이프라인 연결부. 선택된 대상과 랜드마크를 각각 world 좌표로 변환.
     """
-    if intrinsics is None:
-        failure = TransformResult.failed(TransformFailure.NO_INTRINSICS)
-        return GroundingCoords(target=failure, anchor=failure)
-
-    if not _frame_size_matches(batch, intrinsics):
-        failure = TransformResult.failed(TransformFailure.FRAME_SIZE_MISMATCH)
-        return GroundingCoords(target=failure, anchor=failure)
 
     camera_id = batch.camera_id
     extrinsic = pose_provider.get_extrinsic(camera_id)
-    if extrinsic is None:
-        failure = TransformResult.failed(TransformFailure.NO_EXTRINSIC)
-        return GroundingCoords(target=failure, anchor=failure)
-
     ground_height = pose_provider.get_ground_height(camera_id)
+
+    # 픽셀 역투영을 불가능하게 만드는 사유.
+    if intrinsics is None:
+        return _both_sides_failed(TransformFailure.NO_INTRINSICS)
+    if not _frame_size_matches(batch, intrinsics):
+        return _both_sides_failed(TransformFailure.FRAME_SIZE_MISMATCH)
+    if extrinsic is None:
+        return _both_sides_failed(TransformFailure.NO_EXTRINSIC)
     if ground_height is None:
-        failure = TransformResult.failed(TransformFailure.NO_GROUND_HEIGHT)
-        return GroundingCoords(target=failure, anchor=failure)
+        return _both_sides_failed(TransformFailure.NO_GROUND_HEIGHT)
 
     target = pixel_to_world(
         selected.representative_pixel, intrinsics, extrinsic, ground_height
     )
 
-    # anchor가 없는 이유는 두 가지이고 성격이 정반대다.
-    #   - 명령에 랜드마크 이름이 있는데 탐지가 없음 -> 우리 쪽 탐지 실패
-    #   - 명령에 랜드마크 이름 자체가 없음          -> 정상. 계산할 대상이 없을 뿐
-    # 폴백 정책과 로그 해석이 갈리므로 한 값으로 뭉치지 않는다.
+    #   - 명령에 랜드마크 이름이 있는데 탐지가 없음 -> 탐지 실패
+    #   - 명령에 랜드마크 이름 자체가 없음          -> 정상
     if selected.landmark_detection is not None:
         anchor = pixel_to_world(
             representative_pixel_of(selected.landmark_detection),
