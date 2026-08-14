@@ -108,8 +108,11 @@ def install_offline_ros_stubs() -> bool:
     param_mod.Parameter = _Parameter
 
     for pkg, names in (
-        ("std_msgs.msg", ("String", "Bool")),
-        ("sensor_msgs.msg", ("Image", "CameraInfo", "Imu", "LaserScan", "JointState")),
+        ("std_msgs.msg", ("String", "Bool", "Float32")),
+        (
+            "sensor_msgs.msg",
+            ("Image", "CameraInfo", "Imu", "LaserScan", "PointCloud2", "JointState"),
+        ),
         ("geometry_msgs.msg", ("Twist", "PoseStamped")),
         ("nav_msgs.msg", ("Odometry", "OccupancyGrid")),
     ):

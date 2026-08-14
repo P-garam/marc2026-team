@@ -1,4 +1,4 @@
-"""Unit tests for Result Builder → marc_sdk.GroundingResult."""
+"""Unit tests for Result Builder → marc_sdk.GroundingResult (CT v0.2)."""
 
 from __future__ import annotations
 
@@ -13,14 +13,16 @@ import offline_ros_stubs  # noqa: E402,F401  # test-only; must precede marc_sdk 
 
 from marc_sdk.types import GroundingResult
 
-from agent.result_builder import ResultBuildError, build_grounding_result
-from agent.result_builder.ct_contract import (
+from agent.coordinate_transformer import (
+    CoordSource,
     GroundingCoords,
+    SubmissionCoord,
     TransformFailure,
     TransformResult,
     WorldPoint,
 )
-from agent.schemas import Detection, ParsedCommand, SelectedTarget
+from agent.result_builder import ResultBuildError, build_grounding_result
+from agent.schemas import Detection, DetectionBatch, ParsedCommand, SelectedTarget
 
 
 CAMERA_ID = "rig_3_b"
@@ -66,16 +68,41 @@ def _selected(**overrides) -> SelectedTarget:
     return SelectedTarget(**base)
 
 
+def _batch(camera_id: str = CAMERA_ID) -> DetectionBatch:
+    return DetectionBatch(
+        camera_id=camera_id,
+        image_width=1280,
+        image_height=720,
+        detections=(),
+    )
+
+
+def _direct(point: WorldPoint) -> SubmissionCoord:
+    return SubmissionCoord(point=point, source=CoordSource.DIRECT)
+
+
+def _coords_success(
+    target: WorldPoint,
+    anchor: WorldPoint,
+) -> GroundingCoords:
+    return GroundingCoords(
+        target=TransformResult.success(target),
+        anchor=TransformResult.success(anchor),
+        target_submission=_direct(target),
+        anchor_submission=_direct(anchor),
+    )
+
+
 class TestBuildGroundingResultSuccess(unittest.TestCase):
     def test_successful_coords_produce_sdk_grounding_result(self):
-        parsed = _parsed()
-        selected = _selected()
-        coords = GroundingCoords(
-            target=TransformResult.success(WorldPoint(-59.2, 148.8, 16.5)),
-            anchor=TransformResult.success(WorldPoint(-59.92, 149.28, 16.5)),
+        target = WorldPoint(-59.2, 148.8, 16.5)
+        anchor = WorldPoint(-59.92, 149.28, 16.5)
+        result = build_grounding_result(
+            _parsed(),
+            _selected(),
+            _coords_success(target, anchor),
+            precise_batch=_batch(),
         )
-
-        result = build_grounding_result(parsed, selected, coords)
 
         self.assertIsInstance(result, GroundingResult)
         self.assertEqual(result.camera_id, CAMERA_ID)
@@ -98,88 +125,130 @@ class TestBuildGroundingResultSuccess(unittest.TestCase):
             landmark="bench",
             relation="near",
         )
-        coords = GroundingCoords(
-            target=TransformResult.success(WorldPoint(1.0, 2.0, 3.0)),
-            anchor=TransformResult.success(WorldPoint(4.0, 5.0, 6.0)),
+        result = build_grounding_result(
+            parsed,
+            selected,
+            _coords_success(WorldPoint(1.0, 2.0, 3.0), WorldPoint(4.0, 5.0, 6.0)),
+            precise_batch=_batch(),
         )
-
-        result = build_grounding_result(parsed, selected, coords)
         self.assertEqual(result.target_type, "cola_can")
 
     def test_sdk_landmark_field_maps_none_to_empty_string(self):
-        """SDK ``landmark`` is ``str`` (default ``""``). This is field mapping only.
-
-        It is not the landmark-absent command submission policy. That case is
-        still pending CT's ``LANDMARK_NOT_REQUIRED`` / ``LANDMARK_NOT_DETECTED``
-        split; see ``TestLandmarkAbsentPolicyPending``.
-        """
         parsed = _parsed(landmark=None, relation=None)
         selected = _selected(landmark=None, relation=None, landmark_detection=None)
-        coords = GroundingCoords(
-            target=TransformResult.success(WorldPoint(1.0, 2.0, 3.0)),
-            anchor=TransformResult.success(WorldPoint(1.0, 2.0, 3.0)),
+        point = WorldPoint(1.0, 2.0, 3.0)
+        result = build_grounding_result(
+            parsed,
+            selected,
+            _coords_success(point, point),
+            precise_batch=_batch(),
         )
-
-        result = build_grounding_result(parsed, selected, coords)
         self.assertEqual(result.landmark, "")
 
-
-class TestBuildGroundingResultFailures(unittest.TestCase):
-    def test_target_failure_does_not_emit_grounding_result(self):
-        coords = GroundingCoords(
-            target=TransformResult.failed(TransformFailure.NO_EXTRINSIC),
-            anchor=TransformResult.success(WorldPoint(1.0, 2.0, 3.0)),
+    def test_camera_id_comes_from_precise_batch(self):
+        result = build_grounding_result(
+            _parsed(),
+            _selected(),
+            _coords_success(WorldPoint(1.0, 2.0, 3.0), WorldPoint(4.0, 5.0, 6.0)),
+            precise_batch=_batch(CAMERA_ID),
+            camera_selection_id=CAMERA_ID,
         )
+        self.assertEqual(result.camera_id, CAMERA_ID)
 
-        with self.assertRaises(ResultBuildError) as ctx:
-            build_grounding_result(_parsed(), _selected(), coords)
 
-        self.assertEqual(ctx.exception.which, "target")
-        self.assertIs(ctx.exception.failure, TransformFailure.NO_EXTRINSIC)
-
-    def test_anchor_failure_does_not_emit_grounding_result(self):
+class TestSubmissionFallbackAndFailures(unittest.TestCase):
+    def test_landmark_not_required_uses_submission_not_diagnostic_ok(self):
+        """Diagnostic anchor may fail; submission still carries target via OTHER_SIDE."""
+        point = WorldPoint(-60.0, 150.0, 16.5)
         coords = GroundingCoords(
-            target=TransformResult.success(WorldPoint(1.0, 2.0, 3.0)),
-            anchor=TransformResult.failed(TransformFailure.NO_LANDMARK),
+            target=TransformResult.success(point),
+            anchor=TransformResult.failed(TransformFailure.LANDMARK_NOT_REQUIRED),
+            target_submission=_direct(point),
+            anchor_submission=SubmissionCoord(
+                point=point, source=CoordSource.OTHER_SIDE
+            ),
         )
+        parsed = _parsed(landmark=None, relation=None)
+        selected = _selected(landmark=None, relation=None, landmark_detection=None)
 
-        with self.assertRaises(ResultBuildError) as ctx:
-            build_grounding_result(_parsed(), _selected(), coords)
+        result = build_grounding_result(
+            parsed, selected, coords, precise_batch=_batch()
+        )
+        self.assertEqual(result.target_coord, [-60.0, 150.0, 16.5])
+        self.assertEqual(result.anchor_coord, [-60.0, 150.0, 16.5])
 
-        self.assertEqual(ctx.exception.which, "anchor")
-        self.assertIs(ctx.exception.failure, TransformFailure.NO_LANDMARK)
+    def test_fallback_submission_still_builds_grounding_result(self):
+        """Any non-DIRECT source is fine; Builder must not require a specific source."""
+        point = WorldPoint(-59.5, 149.0, 16.5)
+        coords = GroundingCoords(
+            target=TransformResult.failed(TransformFailure.RAY_PARALLEL_TO_GROUND),
+            anchor=TransformResult.failed(TransformFailure.RAY_PARALLEL_TO_GROUND),
+            target_submission=SubmissionCoord(
+                point=point, source=CoordSource.IMAGE_BOTTOM
+            ),
+            anchor_submission=SubmissionCoord(
+                point=point, source=CoordSource.IMAGE_BOTTOM
+            ),
+        )
+        result = build_grounding_result(
+            _parsed(), _selected(), coords, precise_batch=_batch()
+        )
+        self.assertEqual(result.target_coord, [-59.5, 149.0, 16.5])
+        self.assertEqual(result.anchor_coord, [-59.5, 149.0, 16.5])
 
-    def test_failure_does_not_invent_zero_coordinates(self):
+    def test_missing_submission_raises_without_zero_coords(self):
         coords = GroundingCoords(
             target=TransformResult.failed(TransformFailure.NO_GROUND_HEIGHT),
             anchor=TransformResult.failed(TransformFailure.NO_GROUND_HEIGHT),
+            # default submission is UNAVAILABLE / None
         )
-
-        with self.assertRaises(ResultBuildError):
-            build_grounding_result(_parsed(), _selected(), coords)
-
-
-class TestLandmarkAbsentPolicyPending(unittest.TestCase):
-    """Landmark-absent commands currently yield CT ``NO_LANDMARK`` on anchor.
-
-    Final GroundingResult policy waits on CT's planned
-    ``LANDMARK_NOT_REQUIRED`` / ``LANDMARK_NOT_DETECTED`` split. Until then the
-    Builder refuses to invent a success path.
-    """
-
-    def test_current_no_landmark_anchor_is_not_treated_as_success(self):
-        parsed = _parsed(landmark=None, relation=None)
-        selected = _selected(landmark=None, relation=None, landmark_detection=None)
-        coords = GroundingCoords(
-            target=TransformResult.success(WorldPoint(-60.0, 150.0, 16.5)),
-            anchor=TransformResult.failed(TransformFailure.NO_LANDMARK),
-        )
-
         with self.assertRaises(ResultBuildError) as ctx:
-            build_grounding_result(parsed, selected, coords)
+            build_grounding_result(_parsed(), _selected(), coords, precise_batch=_batch())
+        self.assertEqual(ctx.exception.which, "target")
+        self.assertNotEqual(getattr(ctx.exception, "coords", None), [0.0, 0.0, 0.0])
 
+    def test_target_submission_none_raises(self):
+        point = WorldPoint(1.0, 2.0, 3.0)
+        coords = GroundingCoords(
+            target=TransformResult.failed(TransformFailure.NO_EXTRINSIC),
+            anchor=TransformResult.success(point),
+            target_submission=SubmissionCoord(source=CoordSource.UNAVAILABLE),
+            anchor_submission=_direct(point),
+        )
+        with self.assertRaises(ResultBuildError) as ctx:
+            build_grounding_result(_parsed(), _selected(), coords, precise_batch=_batch())
+        self.assertEqual(ctx.exception.which, "target")
+
+    def test_anchor_submission_none_raises(self):
+        point = WorldPoint(1.0, 2.0, 3.0)
+        coords = GroundingCoords(
+            target=TransformResult.success(point),
+            anchor=TransformResult.failed(TransformFailure.LANDMARK_NOT_DETECTED),
+            target_submission=_direct(point),
+            anchor_submission=SubmissionCoord(source=CoordSource.UNAVAILABLE),
+        )
+        with self.assertRaises(ResultBuildError) as ctx:
+            build_grounding_result(_parsed(), _selected(), coords, precise_batch=_batch())
         self.assertEqual(ctx.exception.which, "anchor")
-        self.assertIs(ctx.exception.failure, TransformFailure.NO_LANDMARK)
+
+    def test_camera_id_mismatch_raises(self):
+        coords = _coords_success(WorldPoint(1.0, 2.0, 3.0), WorldPoint(4.0, 5.0, 6.0))
+        with self.assertRaises(ResultBuildError) as ctx:
+            build_grounding_result(
+                _parsed(),
+                _selected(),
+                coords,
+                precise_batch=_batch("other_cam"),
+            )
+        self.assertEqual(ctx.exception.which, "camera_id")
+
+    def test_builder_does_not_reference_bbox_bottom_by_name(self):
+        import inspect
+        import agent.result_builder.builder as builder
+
+        source = inspect.getsource(builder)
+        self.assertNotIn("BBOX_BOTTOM", source)
+        self.assertNotIn("bbox_bottom", source)
 
 
 if __name__ == "__main__":
