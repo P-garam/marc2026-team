@@ -1,5 +1,8 @@
-"""Result building module (planned).
+"""Result building: internal pipeline results → official GroundingResult."""
 
-Will convert the team's internal pipeline results into the official
-`marc_sdk.types.GroundingResult` submission type.
-"""
+from agent.result_builder.builder import ResultBuildError, build_grounding_result
+
+__all__ = [
+    "ResultBuildError",
+    "build_grounding_result",
+]
