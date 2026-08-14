@@ -13,9 +13,11 @@ Mat3 = Tuple[float, float, float, float, float, float, float, float, float]
 """3x3 회전행렬을 가로로 : (r00, r01, r02, r10, r11, r12, r20, r21, r22)."""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class CameraIntrinsics:
     """카메라 내부 파라미터.
+
+    kw_only=True
     """
 
     fx: float
@@ -96,6 +98,9 @@ class WorldPoint:
 
 class TransformFailure(Enum):
     """픽셀 좌표계에서 world 좌표계로 변환 실패했을 때의 에러타입.
+
+    로그 / 진단용. 실제 제출 좌표는 `GroundingCoords`의
+    `target_coord_for_submission()` / `anchor_coord_for_submission()`에 있음.
     """
 
     NO_INTRINSICS = "no_intrinsics"
@@ -124,10 +129,22 @@ class TransformFailure(Enum):
     """교차점이 카메라 뒤에 있음. (픽셀이 위(하늘)를 가리킴)"""
 
     NO_LANDMARK = "no_landmark"
-    """`SelectedTarget.landmark_detection`이 None이라 anchor를 계산할 수 없음."""
+    """`SelectedTarget.landmark_detection`이 None이라 anchor를 계산할 수 없음.
+
+    deprecated : CT는 이 값을 더 이상 반환하지 않음.
+    아래 `LANDMARK_NOT_REQUIRED` / `LANDMARK_NOT_DETECTED`로 대체됨.
+    """
+
+    LANDMARK_NOT_REQUIRED = "landmark_not_required"
+    """명령 자체에 랜드마크가 없어 anchor를 계산할 필요가 없음.
+    """
+
+    LANDMARK_NOT_DETECTED = "landmark_not_detected"
+    """명령에는 랜드마크가 있으나 이 프레임에서 탐지되지 않음.
+    """
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class TransformResult:
     """좌표 하나 또는 좌표가 없는 이유. 둘 중 하나만 채워짐."""
 
@@ -147,13 +164,79 @@ class TransformResult:
         return cls(failure=failure)
 
 
-@dataclass(frozen=True)
+class CoordSource(Enum):
+    """제출 좌표가 어디서 나왔는지. 로그 / 진단용.
+
+    fallback chain의 어느 단계에서 나온 값인지를 나타냄.
+    `DIRECT`가 아니면 fallback이며 단계가 내려갈수록 오차가 커짐.
+    """
+
+    DIRECT = "direct"
+    """대표 픽셀 역투영 성공. fallback 아님."""
+
+    BBOX_BOTTOM = "bbox_bottom"
+    """chain 진입 전 재시도 : 대표 픽셀이 실패해 bbox 바닥 중앙으로 다시 뽑은 값.
+
+    Issue #15 §4에는 없는 CT 자체 추가분임. 
+    물체별 정보를 쓰는 유일한 fallback이라 level 1보다 정확함. PR 참고사항으로 공유 후 합의 예정.
+    """
+
+    OTHER_SIDE = "other_side"
+    """fallback level 1 : 반대쪽(target<->anchor) 좌표를 복사한 값."""
+
+    IMAGE_BOTTOM = "image_bottom"
+    """fallback level 2 : 이미지 하단 중앙 픽셀을 지면에 투영한 값.
+    """
+
+    CAMERA_NADIR = "camera_nadir"
+    """fallback level 3 : 카메라 바로 아래 지면점. 오차 수십 m."""
+
+    UNAVAILABLE = "unavailable"
+    """fallback level 4 : 만들 재료가 없음. `point`는 None."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class SubmissionCoord:
+    """실제로 제출할 좌표 하나와 그 출처.
+    """
+
+    point: Optional[WorldPoint] = None
+    source: CoordSource = CoordSource.UNAVAILABLE
+
+    @property
+    def is_fallback(self) -> bool:
+        return self.source is not CoordSource.DIRECT
+
+    def as_list(self) -> Optional[List[float]]:
+        """제출용 [x, y, z] 낼 값이 없으면 None.
+
+        None을 [0, 0, 0]으로 바꾸지 말 것.
+        지면이 z≈16.5이므로 원점은 맵 바깥 수백 m 지점임.
+        """
+        return None if self.point is None else self.point.as_list()
+
+
+@dataclass(frozen=True, kw_only=True)
 class GroundingCoords:
     """`GroundingResult` 제출에 필요한 좌표 두 개.
+
+    target / anchor는 역투영 시도 결과(진단용),
+    *_submission은 fallback chain까지 적용해 최종 결정된 제출값임.
+    kw_only=True
     """
 
     target: TransformResult
     anchor: TransformResult
+    target_submission: SubmissionCoord = SubmissionCoord()
+    anchor_submission: SubmissionCoord = SubmissionCoord()
+
+    def target_coord_for_submission(self) -> Optional[List[float]]:
+        """GroundingResult.target_coord에 넣을 값. 없으면 None."""
+        return self.target_submission.as_list()
+
+    def anchor_coord_for_submission(self) -> Optional[List[float]]:
+        """GroundingResult.anchor_coord에 넣을 값. 없으면 None."""
+        return self.anchor_submission.as_list()
 
 
 def intrinsics_from_camera_info(msg: Any) -> CameraIntrinsics:
