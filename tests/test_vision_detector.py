@@ -3,17 +3,24 @@
 from __future__ import annotations
 
 from dataclasses import asdict
+import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from agent.vision_detector import (
+    DEFAULT_LIGHTWEIGHT_PRESET,
+    DEFAULT_PRECISE_PRESET,
     Detection,
     DetectionBatch,
+    InferencePreset,
+    RGBFrame,
     VisionDetection,
     VisionDetectionBatch,
     YOLOEVisionDetector,
 )
+from agent.vision_detector.detector import _require_offline_clip_dependency
 
 
 class FakeTensor:
@@ -25,34 +32,45 @@ class FakeTensor:
 
 
 class FakeBoxes:
-    def __init__(self):
-        self.xyxy = FakeTensor([[100.0, 120.0, 250.0, 420.0]])
-        self.conf = FakeTensor([0.91])
-        self.cls = FakeTensor([0])
+    def __init__(self, xyxy=None, confidence=None, classes=None):
+        self.xyxy = FakeTensor(xyxy or [[100.0, 120.0, 250.0, 420.0]])
+        self.conf = FakeTensor(confidence or [0.91])
+        self.cls = FakeTensor(classes or [0])
 
 
 class FakeResult:
-    orig_shape = (720, 1280)
-    names = {0: "person"}
-
-    def __init__(self, boxes=None):
+    def __init__(
+        self,
+        boxes=None,
+        orig_shape=(720, 1280),
+        names=None,
+        bbox_shape=None,
+    ):
         self.boxes = boxes
+        self.orig_shape = orig_shape
+        self.names = names or {0: "person"}
+        if bbox_shape is not None:
+            self.bbox_shape = bbox_shape
 
 
 class FakeModel:
     names = {0: "person"}
 
     def __init__(self, result):
-        self.result = result
+        self.results = list(result) if isinstance(result, (list, tuple)) else [result]
         self.prompts = None
+        self.prompt_history = []
         self.predict_arguments = None
+        self.predict_history = []
 
     def set_classes(self, prompts):
         self.prompts = prompts
+        self.prompt_history.append(prompts)
 
     def predict(self, **kwargs):
         self.predict_arguments = kwargs
-        return [self.result]
+        self.predict_history.append(kwargs)
+        return [self.results.pop(0)]
 
 
 class YOLOEVisionDetectorTests(unittest.TestCase):
@@ -197,6 +215,151 @@ class YOLOEVisionDetectorTests(unittest.TestCase):
                 confidence=1.1,
                 bbox=(0, 0, 10, 10),
             )
+
+    def test_disables_ultralytics_runtime_auto_install(self):
+        self.assertEqual(os.environ.get("YOLO_AUTOINSTALL"), "false")
+
+    def test_missing_clip_fails_before_runtime_auto_install(self):
+        with patch(
+            "agent.vision_detector.detector.import_module",
+            side_effect=ModuleNotFoundError("clip is missing"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "auto-install is disabled"):
+                _require_offline_clip_dependency()
+
+    def test_restores_resized_bbox_to_original_ros_frame(self):
+        model = FakeModel(
+            FakeResult(
+                FakeBoxes(xyxy=[[50.0, 60.0, 125.0, 210.0]]),
+                orig_shape=(360, 640),
+            )
+        )
+        detector = YOLOEVisionDetector(prompts=("person",), model=model)
+        frame = RGBFrame(
+            camera_id="camera-resized",
+            width=1280,
+            height=720,
+            data=bytes(1280 * 720 * 3),
+            timestamp_sec=3.25,
+        )
+
+        with patch.object(RGBFrame, "to_bgr_ndarray", return_value="fake-array"):
+            batch = detector.detect_precise(frame)
+
+        self.assertEqual((batch.image_width, batch.image_height), (1280, 720))
+        self.assertEqual(batch.camera_id, "camera-resized")
+        self.assertEqual(batch.detections[0].bbox, (100.0, 120.0, 250.0, 420.0))
+        self.assertEqual(model.predict_arguments["source"], "fake-array")
+
+    def test_lightweight_and_precise_share_common_output_type(self):
+        model = FakeModel(
+            [FakeResult(FakeBoxes()), FakeResult(FakeBoxes())]
+        )
+        detector = YOLOEVisionDetector(prompts=("person",), model=model)
+        with tempfile.TemporaryDirectory() as folder:
+            image = self._image_file(folder)
+            lightweight = detector.detect_lightweight(image)
+            precise = detector.detect_precise(image)
+
+        self.assertIsInstance(lightweight, DetectionBatch)
+        self.assertIsInstance(precise, DetectionBatch)
+        self.assertEqual(
+            model.predict_history[0]["conf"],
+            DEFAULT_LIGHTWEIGHT_PRESET.confidence,
+        )
+        self.assertEqual(
+            model.predict_history[0]["imgsz"],
+            DEFAULT_LIGHTWEIGHT_PRESET.image_size,
+        )
+        self.assertEqual(
+            model.predict_history[1]["conf"], DEFAULT_PRECISE_PRESET.confidence
+        )
+        self.assertEqual(
+            model.predict_history[1]["imgsz"], DEFAULT_PRECISE_PRESET.image_size
+        )
+
+    def test_presets_can_separate_prompts_and_execution_settings(self):
+        model = FakeModel(
+            [FakeResult(FakeBoxes()), FakeResult(FakeBoxes())]
+        )
+        detector = YOLOEVisionDetector(
+            model=model,
+            lightweight_preset=InferencePreset(
+                "lightweight", ("person",), 0.05, 320
+            ),
+            precise_preset=InferencePreset(
+                "precise", ("person", "bench"), 0.25, 960
+            ),
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            image = self._image_file(folder)
+            detector.detect_lightweight(image)
+            detector.detect_precise(image)
+
+        self.assertEqual(model.prompt_history, [["person"], ["person", "bench"]])
+        self.assertEqual(
+            [(call["conf"], call["imgsz"]) for call in model.predict_history],
+            [(0.05, 320), (0.25, 960)],
+        )
+
+    def test_multi_camera_results_remain_separate(self):
+        model = FakeModel(
+            [
+                FakeResult(FakeBoxes(), orig_shape=(2, 2)),
+                FakeResult(None, orig_shape=(2, 2)),
+                FakeResult(
+                    FakeBoxes(xyxy=[[0.0, 0.0, 1.0, 1.0]]),
+                    orig_shape=(2, 2),
+                ),
+            ]
+        )
+        detector = YOLOEVisionDetector(prompts=("person",), model=model)
+        frames = tuple(
+            RGBFrame(
+                camera_id=f"camera-{index}",
+                width=2,
+                height=2,
+                data=bytes(12),
+            )
+            for index in ("a", "b", "c")
+        )
+
+        with patch.object(
+            RGBFrame,
+            "to_bgr_ndarray",
+            autospec=True,
+            side_effect=lambda frame: f"array:{frame.camera_id}",
+        ):
+            batches = detector.detect_many(frames, mode="lightweight")
+
+        self.assertIsInstance(batches, tuple)
+        self.assertEqual(
+            [batch.camera_id for batch in batches],
+            ["camera-a", "camera-b", "camera-c"],
+        )
+        self.assertEqual([len(batch.detections) for batch in batches], [1, 0, 1])
+        self.assertEqual(
+            [item["source"] for item in model.predict_history],
+            ["array:camera-a", "array:camera-b", "array:camera-c"],
+        )
+        for batch in batches:
+            self.assertTrue(
+                all(
+                    detection.camera_id == batch.camera_id
+                    for detection in batch.detections
+                )
+            )
+
+    def test_multi_camera_rejects_duplicate_camera_ids(self):
+        model = FakeModel(FakeResult(None, orig_shape=(1, 1)))
+        detector = YOLOEVisionDetector(prompts=("person",), model=model)
+        frames = (
+            RGBFrame("camera-a", 1, 1, bytes(3)),
+            RGBFrame("camera-a", 1, 1, bytes(3)),
+        )
+
+        with self.assertRaises(ValueError):
+            detector.detect_many(frames)
 
 
 if __name__ == "__main__":

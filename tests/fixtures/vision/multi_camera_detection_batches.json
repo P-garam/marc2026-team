@@ -1,0 +1,75 @@
+{
+  "batches": [
+    {
+      "camera_id": "camera-a",
+      "image_width": 1280,
+      "image_height": 720,
+      "detections": [
+        {
+          "label": "person",
+          "confidence": 0.91,
+          "bbox": [100.0, 120.0, 250.0, 420.0],
+          "representative_pixel": null,
+          "camera_id": "camera-a",
+          "near_landmark": null,
+          "situation": null,
+          "attributes": {}
+        },
+        {
+          "label": "person",
+          "confidence": 0.78,
+          "bbox": [620.0, 140.0, 760.0, 430.0],
+          "representative_pixel": null,
+          "camera_id": "camera-a",
+          "near_landmark": null,
+          "situation": null,
+          "attributes": {}
+        },
+        {
+          "label": "bench",
+          "confidence": 0.86,
+          "bbox": [280.0, 350.0, 580.0, 610.0],
+          "representative_pixel": null,
+          "camera_id": "camera-a",
+          "near_landmark": null,
+          "situation": null,
+          "attributes": {}
+        }
+      ]
+    },
+    {
+      "camera_id": "camera-b",
+      "image_width": 1920,
+      "image_height": 1080,
+      "detections": [
+        {
+          "label": "bench",
+          "confidence": 0.82,
+          "bbox": [900.0, 600.0, 1350.0, 920.0],
+          "representative_pixel": null,
+          "camera_id": "camera-b",
+          "near_landmark": null,
+          "situation": null,
+          "attributes": {}
+        }
+      ]
+    },
+    {
+      "camera_id": "camera-c",
+      "image_width": 640,
+      "image_height": 480,
+      "detections": [
+        {
+          "label": "person",
+          "confidence": 0.88,
+          "bbox": [210.0, 80.0, 330.0, 390.0],
+          "representative_pixel": null,
+          "camera_id": "camera-c",
+          "near_landmark": null,
+          "situation": null,
+          "attributes": {}
+        }
+      ]
+    }
+  ]
+}

@@ -1,17 +1,25 @@
-"""Offline YOLOE adapter for stored-image object detection."""
+"""Offline YOLOE adapter for stored images and ROS-compatible CCTV frames."""
 
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import dataclass
+from importlib import import_module
 import os
 from pathlib import Path
 from time import perf_counter
-from typing import Any, Iterable, Iterator, Mapping, Optional
+from typing import Any, Iterable, Iterator, Mapping, Optional, Sequence
 
 from agent.schemas import DetectionBatch as CommonDetectionBatch
 
+from .image_adapter import RGBFrame
 from .types import Detection as VisionDetection
 from .types import DetectionBatch as VisionDetectionBatch
+
+
+# The Stage 1 runtime must never install packages or access GitHub implicitly.
+# Ultralytics reads this variable when its utility module is first imported.
+os.environ["YOLO_AUTOINSTALL"] = "false"
 
 
 DEFAULT_MODEL_PATH = Path("models/yoloe-26n-seg.pt")
@@ -34,6 +42,67 @@ DEFAULT_PROMPTS = (
     "pencil case",
     "sunscreen bottle",
 )
+
+
+@dataclass(frozen=True)
+class InferencePreset:
+    """Configuration that changes inference cost without changing its output."""
+
+    name: str
+    prompts: tuple[str, ...]
+    confidence: float
+    image_size: int
+
+    def __post_init__(self) -> None:
+        name = self.name.strip()
+        prompts = tuple(prompt.strip() for prompt in self.prompts if prompt.strip())
+        confidence = float(self.confidence)
+        image_size = int(self.image_size)
+
+        if not name:
+            raise ValueError("preset name must not be empty")
+        if not prompts:
+            raise ValueError("preset must contain at least one prompt")
+        if not 0.0 <= confidence <= 1.0:
+            raise ValueError("preset confidence must be from 0 to 1")
+        if image_size <= 0:
+            raise ValueError("preset image_size must be positive")
+
+        object.__setattr__(self, "name", name)
+        object.__setattr__(self, "prompts", prompts)
+        object.__setattr__(self, "confidence", confidence)
+        object.__setattr__(self, "image_size", image_size)
+
+
+DEFAULT_LIGHTWEIGHT_PRESET = InferencePreset(
+    name="lightweight",
+    prompts=DEFAULT_PROMPTS,
+    confidence=0.10,
+    image_size=416,
+)
+DEFAULT_PRECISE_PRESET = InferencePreset(
+    name="precise",
+    prompts=DEFAULT_PROMPTS,
+    confidence=0.15,
+    image_size=640,
+)
+
+
+VisionInput = Path | str | RGBFrame
+
+
+def _require_offline_clip_dependency() -> None:
+    """Fail before YOLOE can attempt to download its Python CLIP package."""
+
+    try:
+        import_module("clip")
+    except ImportError as exc:
+        raise RuntimeError(
+            "the Ultralytics CLIP Python package is not installed. "
+            "Runtime auto-install is disabled for offline execution. "
+            "Prepare the pinned CLIP wheel on an online machine and install "
+            "it before starting Vision; see docs/vision_cctv_input.md."
+        ) from exc
 
 
 @contextmanager
@@ -62,6 +131,38 @@ def _label_for(names: Any, index: int) -> str:
     return str(names[index])
 
 
+def _image_shape(value: Any, field_name: str) -> tuple[int, int]:
+    try:
+        height, width = (int(item) for item in value)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError(f"{field_name} must contain height and width") from exc
+    if width <= 0 or height <= 0:
+        raise RuntimeError(f"{field_name} dimensions must be positive")
+    return height, width
+
+
+def _restore_bbox(
+    bbox: Iterable[float],
+    coordinate_shape: tuple[int, int],
+    original_shape: tuple[int, int],
+) -> tuple[float, float, float, float]:
+    """Scale and clamp an xyxy box back to the original CCTV frame."""
+
+    coordinate_height, coordinate_width = coordinate_shape
+    original_height, original_width = original_shape
+    x1, y1, x2, y2 = (float(value) for value in bbox)
+    scale_x = original_width / coordinate_width
+    scale_y = original_height / coordinate_height
+
+    restored = (
+        max(0.0, min(float(original_width), x1 * scale_x)),
+        max(0.0, min(float(original_height), y1 * scale_y)),
+        max(0.0, min(float(original_width), x2 * scale_x)),
+        max(0.0, min(float(original_height), y2 * scale_y)),
+    )
+    return restored
+
+
 class YOLOEVisionDetector:
     """Run YOLOE-26N-Seg and return the shared Stage 1 contract.
 
@@ -77,22 +178,34 @@ class YOLOEVisionDetector:
         image_size: int = 640,
         device: str | int = 0,
         model: Optional[Any] = None,
+        lightweight_preset: Optional[InferencePreset] = None,
+        precise_preset: Optional[InferencePreset] = None,
     ) -> None:
-        self.model_path = Path(model_path)
-        self.prompts = tuple(prompt.strip() for prompt in prompts if prompt.strip())
-        if not self.prompts:
-            raise ValueError("at least one prompt is required")
-        if not 0.0 <= confidence <= 1.0:
-            raise ValueError("confidence must be from 0 to 1")
-        if image_size <= 0:
-            raise ValueError("image_size must be positive")
+        configured_prompts = tuple(
+            prompt.strip() for prompt in prompts if prompt.strip()
+        )
+        self.precise_preset = precise_preset or InferencePreset(
+            name="precise",
+            prompts=configured_prompts,
+            confidence=confidence,
+            image_size=image_size,
+        )
+        self.lightweight_preset = lightweight_preset or InferencePreset(
+            name="lightweight",
+            prompts=configured_prompts,
+            confidence=DEFAULT_LIGHTWEIGHT_PRESET.confidence,
+            image_size=DEFAULT_LIGHTWEIGHT_PRESET.image_size,
+        )
 
-        self.confidence = float(confidence)
-        self.image_size = int(image_size)
+        self.model_path = Path(model_path)
+        # Compatibility attributes for existing callers and diagnostics.
+        self.prompts = self.precise_preset.prompts
+        self.confidence = self.precise_preset.confidence
+        self.image_size = self.precise_preset.image_size
         self.device = device
         self._model = model
-        if self._model is not None:
-            self._model.set_classes(list(self.prompts))
+        self._model_was_injected = model is not None
+        self._active_prompts: Optional[tuple[str, ...]] = None
 
     def _load_model(self) -> Any:
         checkpoint = self.model_path.resolve()
@@ -109,11 +222,12 @@ class YOLOEVisionDetector:
                 "install ultralytics==8.4.115"
             ) from exc
 
-        # YOLOE resolves its MobileCLIP prompt encoder relative to the current
-        # directory.  Keep both offline assets together under models/.
+        _require_offline_clip_dependency()
+
+        # Keep the checkpoint and its offline prompt-encoder asset together.
+        # Prompt installation below also runs from this directory.
         with _working_directory(checkpoint.parent):
             model = YOLOE(str(checkpoint))
-            model.set_classes(list(self.prompts))
         return model
 
     def _get_model(self) -> Any:
@@ -123,40 +237,132 @@ class YOLOEVisionDetector:
 
     def detect(
         self,
-        image_path: Path | str,
+        image_path: VisionInput,
         source_id: Optional[str] = None,
         timestamp_sec: Optional[float] = None,
     ) -> CommonDetectionBatch:
-        """Detect objects and expose a common ``DetectionBatch``.
+        """Run the precise path and expose a common ``DetectionBatch``.
 
         ``source_id`` is retained at the Vision boundary for compatibility and
         is mapped to the common ``camera_id`` field by the local adapter.
         """
 
-        return self.detect_local(
-            image_path=image_path,
+        return self.detect_precise(
+            image=image_path,
+            source_id=source_id,
+            timestamp_sec=timestamp_sec,
+        )
+
+    def detect_local(
+        self,
+        image_path: VisionInput,
+        source_id: Optional[str] = None,
+        timestamp_sec: Optional[float] = None,
+    ) -> VisionDetectionBatch:
+        """Run the precise path and retain Vision-only diagnostic metadata."""
+
+        return self.detect_local_with_preset(
+            image=image_path,
+            preset=self.precise_preset,
+            source_id=source_id,
+            timestamp_sec=timestamp_sec,
+        )
+
+    def detect_lightweight(
+        self,
+        image: VisionInput,
+        source_id: Optional[str] = None,
+        timestamp_sec: Optional[float] = None,
+    ) -> CommonDetectionBatch:
+        """Run the camera-scan preset and return the common output type."""
+
+        return self.detect_local_with_preset(
+            image=image,
+            preset=self.lightweight_preset,
             source_id=source_id,
             timestamp_sec=timestamp_sec,
         ).to_common()
 
-    def detect_local(
+    def detect_precise(
         self,
-        image_path: Path | str,
+        image: VisionInput,
+        source_id: Optional[str] = None,
+        timestamp_sec: Optional[float] = None,
+    ) -> CommonDetectionBatch:
+        """Run the selected-camera preset and return the common output type."""
+
+        return self.detect_local_with_preset(
+            image=image,
+            preset=self.precise_preset,
+            source_id=source_id,
+            timestamp_sec=timestamp_sec,
+        ).to_common()
+
+    def detect_many(
+        self,
+        frames: Sequence[RGBFrame],
+        mode: str = "lightweight",
+    ) -> tuple[CommonDetectionBatch, ...]:
+        """Detect one frame per camera without merging camera batches."""
+
+        if mode == "lightweight":
+            preset = self.lightweight_preset
+        elif mode == "precise":
+            preset = self.precise_preset
+        else:
+            raise ValueError("mode must be 'lightweight' or 'precise'")
+
+        camera_ids = [frame.camera_id for frame in frames]
+        if len(camera_ids) != len(set(camera_ids)):
+            raise ValueError("detect_many requires unique camera_id values")
+
+        return tuple(
+            self.detect_local_with_preset(frame, preset).to_common()
+            for frame in frames
+        )
+
+    def detect_local_with_preset(
+        self,
+        image: VisionInput,
+        preset: InferencePreset,
         source_id: Optional[str] = None,
         timestamp_sec: Optional[float] = None,
     ) -> VisionDetectionBatch:
-        """Run inference and retain Vision-only diagnostic metadata."""
+        """Run one input with an explicit preset and retain local metadata."""
 
-        path = Path(image_path)
-        if not path.is_file():
-            raise FileNotFoundError(f"image not found: {path}")
+        original_shape: Optional[tuple[int, int]]
+        if isinstance(image, RGBFrame):
+            if source_id is not None and source_id != image.camera_id:
+                raise ValueError("source_id must match RGBFrame.camera_id")
+            model_source = image.to_bgr_ndarray()
+            resolved_source_id = image.camera_id
+            original_shape = (image.height, image.width)
+            if timestamp_sec is None:
+                timestamp_sec = image.timestamp_sec
+        else:
+            path = Path(image)
+            if not path.is_file():
+                raise FileNotFoundError(f"image not found: {path}")
+            model_source = str(path)
+            resolved_source_id = source_id or f"stored:{path.name}"
+            original_shape = None
 
         model = self._get_model()
+        if self._active_prompts != preset.prompts:
+            if self._model_was_injected:
+                model.set_classes(list(preset.prompts))
+            else:
+                # YOLOE resolves its MobileCLIP asset while prompt classes are
+                # installed, so keep this call beside the offline checkpoint.
+                with _working_directory(self.model_path.resolve().parent):
+                    model.set_classes(list(preset.prompts))
+            self._active_prompts = preset.prompts
+
         started = perf_counter()
         results = model.predict(
-            source=str(path),
-            imgsz=self.image_size,
-            conf=self.confidence,
+            source=model_source,
+            imgsz=preset.image_size,
+            conf=preset.confidence,
             device=self.device,
             verbose=False,
         )
@@ -165,7 +371,13 @@ class YOLOEVisionDetector:
             raise RuntimeError("YOLOE returned no result object")
 
         result = results[0]
-        height, width = (int(value) for value in result.orig_shape)
+        result_shape = _image_shape(result.orig_shape, "result.orig_shape")
+        if original_shape is None:
+            original_shape = result_shape
+        height, width = original_shape
+        coordinate_shape = _image_shape(
+            getattr(result, "bbox_shape", result_shape), "result.bbox_shape"
+        )
         boxes = result.boxes
         detections: list[VisionDetection] = []
         if boxes is not None:
@@ -182,12 +394,16 @@ class YOLOEVisionDetector:
                     VisionDetection(
                         label=_label_for(names, int(class_index)),
                         confidence=float(score),
-                        bbox=tuple(float(value) for value in bbox),
+                        bbox=_restore_bbox(
+                            bbox,
+                            coordinate_shape=coordinate_shape,
+                            original_shape=original_shape,
+                        ),
                     )
                 )
 
         return VisionDetectionBatch(
-            source_id=source_id or f"stored:{path.name}",
+            source_id=resolved_source_id,
             image_width=width,
             image_height=height,
             detections=tuple(detections),

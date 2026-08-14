@@ -1,17 +1,52 @@
-"""Stored-image object detection for the Stage 1 pipeline."""
+"""Stored-image and CCTV-frame object detection for the Stage 1 pipeline."""
 
 from agent.schemas import Detection, DetectionBatch
 
-from .detector import DEFAULT_MODEL_PATH, DEFAULT_PROMPTS, YOLOEVisionDetector
+from .detector import (
+    DEFAULT_LIGHTWEIGHT_PRESET,
+    DEFAULT_MODEL_PATH,
+    DEFAULT_PRECISE_PRESET,
+    DEFAULT_PROMPTS,
+    InferencePreset,
+    YOLOEVisionDetector,
+)
+from .image_adapter import RGBFrame, ROSImageAdapter
+from .evaluation import (
+    CameraLatencySummary,
+    DetectionEvaluationReport,
+    DetectionMetrics,
+    GroundTruthBatch,
+    GroundTruthDetection,
+    LatencyInput,
+    LatencyReport,
+    bbox_iou,
+    evaluate_detections,
+    measure_latency,
+)
 from .types import Detection as VisionDetection
 from .types import DetectionBatch as VisionDetectionBatch
 
 __all__ = [
+    "DEFAULT_LIGHTWEIGHT_PRESET",
     "DEFAULT_MODEL_PATH",
+    "DEFAULT_PRECISE_PRESET",
     "DEFAULT_PROMPTS",
+    "CameraLatencySummary",
     "Detection",
     "DetectionBatch",
+    "DetectionEvaluationReport",
+    "DetectionMetrics",
+    "GroundTruthBatch",
+    "GroundTruthDetection",
+    "InferencePreset",
+    "LatencyInput",
+    "LatencyReport",
+    "RGBFrame",
+    "ROSImageAdapter",
     "VisionDetection",
     "VisionDetectionBatch",
     "YOLOEVisionDetector",
+    "bbox_iou",
+    "evaluate_detections",
+    "measure_latency",
 ]

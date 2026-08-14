@@ -9,7 +9,9 @@ from agent.coordinate_transformer.camera_pose_provider import CameraPoseProvider
 from agent.coordinate_transformer.types import (
     CameraExtrinsic,
     CameraIntrinsics,
+    CoordSource,
     GroundingCoords,
+    SubmissionCoord,
     TransformFailure,
     TransformResult,
     Vec3,
@@ -142,6 +144,84 @@ def _frame_size_matches(batch: DetectionBatch, intrinsics: CameraIntrinsics) -> 
     return True
 
 
+def _camera_nadir(
+    extrinsic: Optional[CameraExtrinsic],
+    ground_height: Optional[float],
+) -> Optional[WorldPoint]:
+    """카메라 바로 아래 지면점. fallback level 3.
+    """
+    if extrinsic is None or ground_height is None:
+        return None
+    x, y, _z = extrinsic.position_world
+    return WorldPoint(x=x, y=y, z=ground_height)
+
+
+def _both_sides_failed(
+    failure: TransformFailure,
+    extrinsic: Optional[CameraExtrinsic] = None,
+    ground_height: Optional[float] = None,
+) -> GroundingCoords:
+    """target과 anchor가 같은 사유로 함께 실패한 결과.
+
+    픽셀을 못 쓰는 사유이므로 fallback level 2·1은 건너뛰고 3 아니면 4.
+    """
+    failed = TransformResult.failed(failure)
+    nadir = _camera_nadir(extrinsic, ground_height)
+    submission = (
+        SubmissionCoord(point=nadir, source=CoordSource.CAMERA_NADIR)
+        if nadir is not None
+        else SubmissionCoord()
+    )
+    return GroundingCoords(
+        target=failed,
+        anchor=failed,
+        target_submission=submission,
+        anchor_submission=submission,
+    )
+
+
+def _retry_pixel(detection: Optional[Detection]) -> Optional[Pixel]:
+    """chain 진입 전 재시도 픽셀. bbox 바닥 중앙.
+    """
+    if detection is None:
+        return None
+    return bottom_center_of(detection.bbox)
+
+
+def _image_bottom_center(
+    batch: DetectionBatch,
+    intrinsics: CameraIntrinsics,
+) -> Optional[Pixel]:
+    """이미지 전체의 하단 중앙 픽셀. fallback level 2용.
+    """
+    width = batch.image_width if batch.image_width is not None else intrinsics.width
+    height = batch.image_height if batch.image_height is not None else intrinsics.height
+    if width is None or height is None:
+        return None
+    return (width / 2.0, float(height))
+
+
+def _resolve_one_side(
+    result: TransformResult,
+    detection: Optional[Detection],
+    intrinsics: CameraIntrinsics,
+    extrinsic: CameraExtrinsic,
+    ground_height: float,
+) -> SubmissionCoord:
+    """좌표 한쪽의 제출값을 결정. bbox 재시도까지만 담당.
+    """
+    if result.ok:
+        return SubmissionCoord(point=result.point, source=CoordSource.DIRECT)
+
+    retry = _retry_pixel(detection)
+    if retry is not None:
+        retried = pixel_to_world(retry, intrinsics, extrinsic, ground_height)
+        if retried.ok:
+            return SubmissionCoord(point=retried.point, source=CoordSource.BBOX_BOTTOM)
+
+    return SubmissionCoord()
+
+
 def transform_selected_target(
     selected: SelectedTarget,
     batch: DetectionBatch,
@@ -150,37 +230,85 @@ def transform_selected_target(
 ) -> GroundingCoords:
     """파이프라인 연결부. 선택된 대상과 랜드마크를 각각 world 좌표로 변환.
     """
-    if intrinsics is None:
-        failure = TransformResult.failed(TransformFailure.NO_INTRINSICS)
-        return GroundingCoords(target=failure, anchor=failure)
-
-    if not _frame_size_matches(batch, intrinsics):
-        failure = TransformResult.failed(TransformFailure.FRAME_SIZE_MISMATCH)
-        return GroundingCoords(target=failure, anchor=failure)
 
     camera_id = batch.camera_id
     extrinsic = pose_provider.get_extrinsic(camera_id)
-    if extrinsic is None:
-        failure = TransformResult.failed(TransformFailure.NO_EXTRINSIC)
-        return GroundingCoords(target=failure, anchor=failure)
-
     ground_height = pose_provider.get_ground_height(camera_id)
+
+    # 픽셀 역투영을 불가능하게 만드는 사유.
+    if intrinsics is None:
+        return _both_sides_failed(TransformFailure.NO_INTRINSICS, extrinsic, ground_height)
+    if not _frame_size_matches(batch, intrinsics):
+        return _both_sides_failed(TransformFailure.FRAME_SIZE_MISMATCH, extrinsic, ground_height)
+    if extrinsic is None:
+        return _both_sides_failed(TransformFailure.NO_EXTRINSIC, extrinsic, ground_height)
     if ground_height is None:
-        failure = TransformResult.failed(TransformFailure.NO_GROUND_HEIGHT)
-        return GroundingCoords(target=failure, anchor=failure)
+        return _both_sides_failed(TransformFailure.NO_GROUND_HEIGHT, extrinsic, ground_height)
 
     target = pixel_to_world(
         selected.representative_pixel, intrinsics, extrinsic, ground_height
     )
 
-    if selected.landmark_detection is None:
-        anchor = TransformResult.failed(TransformFailure.NO_LANDMARK)
-    else:
+    #   - 명령에 랜드마크 이름이 있는데 탐지가 없음 -> 탐지 실패
+    #   - 명령에 랜드마크 이름 자체가 없음          -> 정상
+    if selected.landmark_detection is not None:
         anchor = pixel_to_world(
             representative_pixel_of(selected.landmark_detection),
             intrinsics,
             extrinsic,
             ground_height,
         )
+    elif selected.landmark:
+        anchor = TransformResult.failed(TransformFailure.LANDMARK_NOT_DETECTED)
+    else:
+        anchor = TransformResult.failed(TransformFailure.LANDMARK_NOT_REQUIRED)
 
-    return GroundingCoords(target=target, anchor=anchor)
+    # chain 진입 전 : 각자 자기 bbox로 재시도.
+    target_submission = _resolve_one_side(
+        target, selected.detection, intrinsics, extrinsic, ground_height
+    )
+    anchor_submission = _resolve_one_side(
+        anchor, selected.landmark_detection, intrinsics, extrinsic, ground_height
+    )
+
+    # fallback level 1 : 한쪽만 확보됐으면 반대쪽에 복사.
+    if target_submission.point is None and anchor_submission.point is not None:
+        target_submission = SubmissionCoord(
+            point=anchor_submission.point, source=CoordSource.OTHER_SIDE
+        )
+    elif anchor_submission.point is None and target_submission.point is not None:
+        anchor_submission = SubmissionCoord(
+            point=target_submission.point, source=CoordSource.OTHER_SIDE
+        )
+
+    # fallback level 2 : 양쪽 다 비었고 재료가 있으면 이미지 하단 중앙을 지면에 투영.
+    if target_submission.point is None:
+        pixel = _image_bottom_center(batch, intrinsics)
+        if pixel is not None:
+            projected = pixel_to_world(pixel, intrinsics, extrinsic, ground_height)
+            if projected.ok:
+                both = SubmissionCoord(
+                    point=projected.point, source=CoordSource.IMAGE_BOTTOM
+                )
+                target_submission = both
+                anchor_submission = both
+
+    # fallback level 3 : level 2도 못 쓰면 카메라 바로 아래 지면점.
+    # 여기까지 왔을 때 level 4(None)는 안 나옴.
+    # extrinsic, ground_height가 확보된 경로이므로 nadir는 항상 계산됨.
+    if target_submission.point is None:
+        nadir = _camera_nadir(extrinsic, ground_height)
+        both = (
+            SubmissionCoord(point=nadir, source=CoordSource.CAMERA_NADIR)
+            if nadir is not None
+            else SubmissionCoord()
+        )
+        target_submission = both
+        anchor_submission = both
+
+    return GroundingCoords(
+        target=target,
+        anchor=anchor,
+        target_submission=target_submission,
+        anchor_submission=anchor_submission,
+    )

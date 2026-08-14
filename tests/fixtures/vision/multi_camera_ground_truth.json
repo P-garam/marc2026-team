@@ -1,0 +1,30 @@
+{
+  "batches": [
+    {
+      "camera_id": "camera-a",
+      "image_width": 1280,
+      "image_height": 720,
+      "detections": [
+        {"label": "person", "bbox": [100.0, 120.0, 250.0, 420.0]},
+        {"label": "person", "bbox": [600.0, 130.0, 760.0, 430.0]},
+        {"label": "bench", "bbox": [300.0, 360.0, 580.0, 610.0]}
+      ]
+    },
+    {
+      "camera_id": "camera-b",
+      "image_width": 1920,
+      "image_height": 1080,
+      "detections": [
+        {"label": "person", "bbox": [200.0, 180.0, 430.0, 870.0]}
+      ]
+    },
+    {
+      "camera_id": "camera-c",
+      "image_width": 640,
+      "image_height": 480,
+      "detections": [
+        {"label": "person", "bbox": [205.0, 75.0, 335.0, 395.0]}
+      ]
+    }
+  ]
+}

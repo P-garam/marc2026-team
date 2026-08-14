@@ -24,6 +24,7 @@ venv/
 *.ckpt
 *.safetensors
 /models/*.ts
+offline_wheels/
 
 # -- Datasets / large images / experiment outputs --
 datasets/
