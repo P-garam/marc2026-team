@@ -182,6 +182,45 @@ class TestTargetSelector(unittest.TestCase):
         self.assertEqual(selected_cam.detection_batch.camera_id, "cam_C")
         self.assertIn("Relation match 'right'(+30)", selected_cam.reason)
 
+    def test_normalization_label_match(self):
+        parsed = ParsedCommand(raw_command="테이블", target="person", landmark="picnic_table")
+        batch = DetectionBatch(
+            camera_id="cam_01",
+            detections=[
+                Detection(label="picnic table", confidence=1.0, bbox=(10.0, 10.0, 50.0, 50.0), camera_id="cam_01"),
+                Detection(label="person", confidence=0.9, bbox=(20.0, 20.0, 30.0, 30.0), camera_id="cam_01", near_landmark="picnic table")
+            ]
+        )
+        selected = TargetSelector.select_target(parsed, batch)
+        self.assertIsNotNone(selected)
+        self.assertIsNotNone(selected.landmark_detection)
+        self.assertEqual(selected.landmark_detection.label, "picnic table")
+
+    def test_target_candidate_filtering(self):
+        parsed = ParsedCommand(raw_command="사람", target="person")
+        batch = DetectionBatch(
+            camera_id="cam_01",
+            detections=[
+                Detection(label="tumbler", confidence=1.0, bbox=(10.0, 10.0, 50.0, 50.0), camera_id="cam_01"),
+                Detection(label="person", confidence=0.8, bbox=(20.0, 20.0, 30.0, 30.0), camera_id="cam_01")
+            ]
+        )
+        selected = TargetSelector.select_target(parsed, batch)
+        self.assertIsNotNone(selected)
+        self.assertEqual(selected.detection.label, "person")
+
+    def test_unknown_target_filtering(self):
+        parsed = ParsedCommand(raw_command="zzzz", target="unknown")
+        batch = DetectionBatch(
+            camera_id="cam_01",
+            detections=[
+                Detection(label="person", confidence=1.0, bbox=(10.0, 10.0, 50.0, 50.0), camera_id="cam_01"),
+            ]
+        )
+        selected = TargetSelector.select_target(parsed, batch)
+        self.assertIsNone(selected)
+
+
 if __name__ == "__main__":
     unittest.main()
 

@@ -24,6 +24,21 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional, Sequence, Tuple
 
+
+def normalize_label(label: Optional[str]) -> str:
+    """Normalize object labels for matching between Parser and Vision."""
+    if not label:
+        return ""
+    label = label.lower().strip()
+    label = label.replace("_", " ")
+    
+    synonyms = {
+        "pencil case": "pencilcase",
+        "sunscreen bottle": "sunblock",
+    }
+    return synonyms.get(label, label)
+
+
 BBox = Tuple[float, float, float, float]  # (x1, y1, x2, y2)
 Pixel = Tuple[float, float]  # (x, y)
 

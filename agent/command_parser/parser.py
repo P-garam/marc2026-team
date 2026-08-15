@@ -21,7 +21,9 @@ class CommandParser:
         "umbrella": ["umbrella", "parasol", "우산", "양산"],
         "pencilcase": ["pencil case", "pencilcase", "pen case", "필통", "펜케이스"],
         "cola_can": ["cola can", "soda can", "drink can", "beverage can", "cola", "soda", "콜라", "콜라캔", "음료캔", "캔"],
-        "person": ["person", "people", "someone", "one", "who", "them", "man", "woman", "human", "사람", "인간", "남성", "여성", "자"]
+        "person": ["person", "people", "someone", "one", "who", "them", "man", "woman", "human", "사람", "인간", "남성", "여성", "자"],
+        "mug": ["mug", "cup", "머그", "컵", "머그컵"],
+        "sunblock": ["sunblock", "sunscreen", "sunscreen bottle", "suncream", "선블록", "썬블록", "선크림", "썬크림", "자외선 차단제"]
     }
 
     # Official landmarks with saliency weighting (specific objects > background floors)
@@ -92,7 +94,7 @@ class CommandParser:
         text_lower = text.lower()
 
         # 1. Target Detection
-        target = "person"  # default stage 1 target fallback
+        target = "unknown"  # default stage 1 target fallback
         target_indices: List[int] = []
         for t_key, keywords in cls.TARGET_MAP.items():
             found = False
