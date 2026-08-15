@@ -196,6 +196,23 @@ class TestTargetSelector(unittest.TestCase):
         self.assertIsNotNone(selected.landmark_detection)
         self.assertEqual(selected.landmark_detection.label, "picnic table")
 
+    def test_vision_label_aliases(self):
+        # test red mug -> mug
+        parsed_mug = ParsedCommand(raw_command="머그", target="mug")
+        batch_mug = DetectionBatch(
+            camera_id="cam_01",
+            detections=[Detection(label="red mug", confidence=1.0, bbox=(0,0,10,10), camera_id="cam_01")]
+        )
+        self.assertEqual(TargetSelector.select_target(parsed_mug, batch_mug).detection.label, "red mug")
+        
+        # test small white bottle -> sunblock
+        parsed_sunblock = ParsedCommand(raw_command="썬크림", target="sunblock")
+        batch_sunblock = DetectionBatch(
+            camera_id="cam_01",
+            detections=[Detection(label="small white bottle", confidence=1.0, bbox=(0,0,10,10), camera_id="cam_01")]
+        )
+        self.assertEqual(TargetSelector.select_target(parsed_sunblock, batch_sunblock).detection.label, "small white bottle")
+
     def test_target_candidate_filtering(self):
         parsed = ParsedCommand(raw_command="사람", target="person")
         batch = DetectionBatch(

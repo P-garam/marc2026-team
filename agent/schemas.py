@@ -35,6 +35,8 @@ def normalize_label(label: Optional[str]) -> str:
     synonyms = {
         "pencil case": "pencilcase",
         "sunscreen bottle": "sunblock",
+        "small white bottle": "sunblock",
+        "red mug": "mug",
     }
     return synonyms.get(label, label)
 
