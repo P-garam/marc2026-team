@@ -1,0 +1,405 @@
+"""Stage 1 runtime orchestration for MARC R02.
+
+Wires real Mission → Parser → CCTV Vision → Selector → CT → Builder.
+
+ROS / YOLO / MARCClient are injected at construction time so unit tests can
+exercise the same control flow with fixtures.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable, List, Optional, Sequence
+
+from marc_sdk.types import GroundingResult, Mission
+
+from agent.command_parser.parser import CommandParser
+from agent.coordinate_transformer import (
+    CameraIntrinsics,
+    CameraPoseProvider,
+    intrinsics_from_camera_info,
+    make_runtime_pose_provider,
+    transform_selected_target,
+)
+from agent.result_builder import ResultBuildError, build_grounding_result
+from agent.schemas import DetectionBatch
+from agent.target_selector.selector import TargetSelector
+from agent.vision_detector import RGBFrame, ROSImageAdapter, YOLOEVisionDetector
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class Stage1Timings:
+    """Wall-clock milliseconds for each Stage 1 step."""
+
+    parser_ms: float = 0.0
+    lightweight_ms: float = 0.0
+    select_camera_ms: float = 0.0
+    precise_ms: float = 0.0
+    select_target_ms: float = 0.0
+    ct_ms: float = 0.0
+    builder_ms: float = 0.0
+    total_ms: float = 0.0
+
+
+@dataclass
+class Stage1RunTrace:
+    """Diagnostic snapshot for one Stage 1 mission (safe to log; no secrets)."""
+
+    command: str
+    round: Optional[int] = None
+    total_rounds: Optional[int] = None
+    parsed_target: Optional[str] = None
+    parsed_landmark: Optional[str] = None
+    parsed_relation: Optional[str] = None
+    lightweight_camera_count: int = 0
+    selected_camera_id: Optional[str] = None
+    precise_detection_count: int = 0
+    selected_target_label: Optional[str] = None
+    selected_landmark_label: Optional[str] = None
+    representative_pixel: Optional[tuple] = None
+    target_source: Optional[str] = None
+    anchor_source: Optional[str] = None
+    target_is_fallback: Optional[bool] = None
+    anchor_is_fallback: Optional[bool] = None
+    target_coord: Optional[List[float]] = None
+    anchor_coord: Optional[List[float]] = None
+    timings: Stage1Timings = field(default_factory=Stage1Timings)
+    failure: Optional[str] = None
+    result: Optional[GroundingResult] = None
+
+
+FrameProvider = Callable[[Any], Sequence[RGBFrame]]
+PreciseFrameProvider = Callable[[Any, str], RGBFrame]
+IntrinsicsProvider = Callable[[Any, str], CameraIntrinsics]
+LightweightVisionFn = Callable[[Sequence[RGBFrame]], Sequence[DetectionBatch]]
+PreciseVisionFn = Callable[[RGBFrame], DetectionBatch]
+
+
+def collect_cctv_frames(client: Any) -> List[RGBFrame]:
+    """Convert latest MARCClient CCTV images into ``RGBFrame`` inputs."""
+    camera_ids = list(client.list_cctv() or [])
+    frames: List[RGBFrame] = []
+    missing: List[str] = []
+    for camera_id in camera_ids:
+        message = client.get_cctv_image(camera_id)
+        if message is None:
+            missing.append(camera_id)
+            continue
+        frames.append(ROSImageAdapter.from_message(message, camera_id))
+    if missing:
+        logger.warning("CCTV images missing for cameras=%s", missing)
+    if not frames:
+        raise ResultBuildError(
+            "no CCTV RGB frames available from MARCClient",
+            which="cctv",
+        )
+    return frames
+
+
+def fetch_precise_frame(client: Any, camera_id: str) -> RGBFrame:
+    message = client.get_cctv_image(camera_id)
+    if message is None:
+        raise ResultBuildError(
+            f"precise CCTV image unavailable for camera_id={camera_id!r}",
+            which="cctv",
+        )
+    return ROSImageAdapter.from_message(message, camera_id)
+
+
+def fetch_intrinsics(client: Any, camera_id: str) -> CameraIntrinsics:
+    info = client.get_cctv_info(camera_id)
+    if info is None:
+        raise ResultBuildError(
+            f"CameraInfo unavailable for camera_id={camera_id!r}",
+            which="intrinsics",
+        )
+    return intrinsics_from_camera_info(info)
+
+
+class Stage1RuntimePipeline:
+    """End-to-end Stage 1 pipeline used by the participant runtime."""
+
+    def __init__(
+        self,
+        *,
+        detector: Optional[YOLOEVisionDetector] = None,
+        pose_provider: Optional[CameraPoseProvider] = None,
+        frame_provider: Optional[FrameProvider] = None,
+        precise_frame_provider: Optional[PreciseFrameProvider] = None,
+        intrinsics_provider: Optional[IntrinsicsProvider] = None,
+        lightweight_vision: Optional[LightweightVisionFn] = None,
+        precise_vision: Optional[PreciseVisionFn] = None,
+    ) -> None:
+        self._detector = detector
+        self._pose_provider = pose_provider
+        self._frame_provider = frame_provider or collect_cctv_frames
+        self._precise_frame_provider = precise_frame_provider or fetch_precise_frame
+        self._intrinsics_provider = intrinsics_provider or fetch_intrinsics
+        self._lightweight_vision = lightweight_vision
+        self._precise_vision = precise_vision
+        self.last_trace: Optional[Stage1RunTrace] = None
+
+    @classmethod
+    def from_connected_client(
+        cls,
+        client: Any,
+        *,
+        detector: Optional[YOLOEVisionDetector] = None,
+    ) -> "Stage1RuntimePipeline":
+        """Build a pipeline after ``MARCClient.connect()`` (node must exist)."""
+        node = getattr(client, "node", None)
+        if node is None:
+            raise ResultBuildError(
+                "MARCClient.node is unavailable; call connect() first",
+                which="runtime",
+            )
+        provider = make_runtime_pose_provider(node=node, client=client)
+        return cls(
+            detector=detector or YOLOEVisionDetector(),
+            pose_provider=provider,
+        )
+
+    def _ensure_detector(self) -> YOLOEVisionDetector:
+        if self._detector is None:
+            self._detector = YOLOEVisionDetector()
+        return self._detector
+
+    def _run_lightweight(self, frames: Sequence[RGBFrame]) -> Sequence[DetectionBatch]:
+        if self._lightweight_vision is not None:
+            return self._lightweight_vision(frames)
+        detector = self._ensure_detector()
+        return detector.detect_many(frames, mode="lightweight")
+
+    def _run_precise(self, frame: RGBFrame) -> DetectionBatch:
+        if self._precise_vision is not None:
+            return self._precise_vision(frame)
+        detector = self._ensure_detector()
+        return detector.detect_precise(frame)
+
+    def run(
+        self,
+        command: str,
+        client: Any,
+        *,
+        round: Optional[int] = None,
+        total_rounds: Optional[int] = None,
+    ) -> GroundingResult:
+        """Run one Stage 1 mission command through the full pipeline."""
+        t0 = time.perf_counter()
+        timings = Stage1Timings()
+        trace = Stage1RunTrace(
+            command=command,
+            round=round,
+            total_rounds=total_rounds,
+            timings=timings,
+        )
+        self.last_trace = trace
+
+        try:
+            result = self._run_inner(command, client, trace, timings)
+            timings.total_ms = (time.perf_counter() - t0) * 1000.0
+            trace.result = result
+            self._log_success(trace)
+            return result
+        except ResultBuildError as exc:
+            timings.total_ms = (time.perf_counter() - t0) * 1000.0
+            trace.failure = f"{exc.which}: {exc}"
+            self._log_failure(trace)
+            raise
+        except Exception as exc:
+            timings.total_ms = (time.perf_counter() - t0) * 1000.0
+            trace.failure = f"unexpected: {type(exc).__name__}: {exc}"
+            self._log_failure(trace)
+            raise
+
+    def run_mission(self, mission: Mission, client: Any) -> GroundingResult:
+        return self.run(
+            mission.voice_command,
+            client,
+            round=getattr(mission, "round", None),
+            total_rounds=getattr(mission, "total_rounds", None),
+        )
+
+    def _run_inner(
+        self,
+        command: str,
+        client: Any,
+        trace: Stage1RunTrace,
+        timings: Stage1Timings,
+    ) -> GroundingResult:
+        if self._pose_provider is None:
+            raise ResultBuildError(
+                "pose_provider is not configured",
+                which="runtime",
+            )
+
+        t = time.perf_counter()
+        parsed = CommandParser.parse(command)
+        timings.parser_ms = (time.perf_counter() - t) * 1000.0
+        trace.parsed_target = parsed.target
+        trace.parsed_landmark = parsed.landmark
+        trace.parsed_relation = parsed.relation
+        logger.info(
+            "parser target=%s landmark=%s relation=%s situation=%s",
+            parsed.target,
+            parsed.landmark,
+            parsed.relation,
+            parsed.situation,
+        )
+
+        if parsed.target == "unknown":
+            raise ResultBuildError(
+                "parser could not identify a Stage 1 target",
+                which="parser",
+            )
+
+        t = time.perf_counter()
+        frames = list(self._frame_provider(client))
+        lightweight_batches = list(self._run_lightweight(frames))
+        timings.lightweight_ms = (time.perf_counter() - t) * 1000.0
+        trace.lightweight_camera_count = len(lightweight_batches)
+        logger.info(
+            "lightweight cameras=%d detections=%s",
+            len(lightweight_batches),
+            [len(batch.detections) for batch in lightweight_batches],
+        )
+
+        t = time.perf_counter()
+        camera_selection = TargetSelector.select_camera(parsed, lightweight_batches)
+        timings.select_camera_ms = (time.perf_counter() - t) * 1000.0
+        if camera_selection is None:
+            raise ResultBuildError(
+                "select_camera returned no CameraSelection",
+                which="camera_selection",
+            )
+        trace.selected_camera_id = camera_selection.camera_id
+        logger.info(
+            "select_camera camera_id=%s score=%s reason=%s",
+            camera_selection.camera_id,
+            camera_selection.score,
+            camera_selection.reason,
+        )
+
+        # Precise Vision must re-run on the selected camera — do not reuse lightweight batch.
+        t = time.perf_counter()
+        precise_frame = self._precise_frame_provider(client, camera_selection.camera_id)
+        precise_batch = self._run_precise(precise_frame)
+        timings.precise_ms = (time.perf_counter() - t) * 1000.0
+        if precise_batch.camera_id != camera_selection.camera_id:
+            raise ResultBuildError(
+                "precise batch camera_id does not match CameraSelection: "
+                f"{precise_batch.camera_id!r} != {camera_selection.camera_id!r}",
+                which="camera_id",
+            )
+        trace.precise_detection_count = len(precise_batch.detections)
+        logger.info(
+            "precise camera_id=%s detections=%d",
+            precise_batch.camera_id,
+            len(precise_batch.detections),
+        )
+
+        t = time.perf_counter()
+        selected = TargetSelector.select_target(parsed, precise_batch)
+        timings.select_target_ms = (time.perf_counter() - t) * 1000.0
+        if selected is None:
+            raise ResultBuildError(
+                "select_target returned no SelectedTarget",
+                which="target_selection",
+            )
+        trace.selected_target_label = selected.detection.label
+        trace.selected_landmark_label = (
+            selected.landmark_detection.label
+            if selected.landmark_detection is not None
+            else None
+        )
+        trace.representative_pixel = selected.representative_pixel
+        logger.info(
+            "select_target label=%s landmark_label=%s pixel=%s score=%s",
+            selected.detection.label,
+            trace.selected_landmark_label,
+            selected.representative_pixel,
+            selected.selection_score,
+        )
+
+        t = time.perf_counter()
+        intrinsics = self._intrinsics_provider(client, camera_selection.camera_id)
+        coords = transform_selected_target(
+            selected,
+            precise_batch,
+            intrinsics,
+            self._pose_provider,
+        )
+        timings.ct_ms = (time.perf_counter() - t) * 1000.0
+        target_coord = coords.target_coord_for_submission()
+        anchor_coord = coords.anchor_coord_for_submission()
+        trace.target_source = coords.target_submission.source.value
+        trace.anchor_source = coords.anchor_submission.source.value
+        trace.target_is_fallback = coords.target_submission.is_fallback
+        trace.anchor_is_fallback = coords.anchor_submission.is_fallback
+        trace.target_coord = target_coord
+        trace.anchor_coord = anchor_coord
+        logger.info(
+            "ct target_source=%s target_fallback=%s target_coord=%s "
+            "anchor_source=%s anchor_fallback=%s anchor_coord=%s",
+            trace.target_source,
+            trace.target_is_fallback,
+            target_coord,
+            trace.anchor_source,
+            trace.anchor_is_fallback,
+            anchor_coord,
+        )
+
+        t = time.perf_counter()
+        result = build_grounding_result(
+            parsed,
+            selected,
+            coords,
+            precise_batch=precise_batch,
+            camera_selection_id=camera_selection.camera_id,
+        )
+        timings.builder_ms = (time.perf_counter() - t) * 1000.0
+        return result
+
+    def _log_success(self, trace: Stage1RunTrace) -> None:
+        result = trace.result
+        logger.info(
+            "stage1 ok round=%s/%s camera_id=%s target_type=%s "
+            "landmark=%s relation=%s target_coord=%s anchor_coord=%s "
+            "latency_ms={parser:%.1f, light:%.1f, cam:%.1f, precise:%.1f, "
+            "sel:%.1f, ct:%.1f, builder:%.1f, total:%.1f}",
+            trace.round,
+            trace.total_rounds,
+            None if result is None else result.camera_id,
+            None if result is None else result.target_type,
+            None if result is None else result.landmark,
+            None if result is None else result.relation,
+            None if result is None else result.target_coord,
+            None if result is None else result.anchor_coord,
+            trace.timings.parser_ms,
+            trace.timings.lightweight_ms,
+            trace.timings.select_camera_ms,
+            trace.timings.precise_ms,
+            trace.timings.select_target_ms,
+            trace.timings.ct_ms,
+            trace.timings.builder_ms,
+            trace.timings.total_ms,
+        )
+
+    def _log_failure(self, trace: Stage1RunTrace) -> None:
+        logger.error(
+            "stage1 failed round=%s/%s command=%r failure=%s "
+            "parsed=(%s,%s,%s) selected_camera=%s latency_total_ms=%.1f",
+            trace.round,
+            trace.total_rounds,
+            trace.command,
+            trace.failure,
+            trace.parsed_target,
+            trace.parsed_landmark,
+            trace.parsed_relation,
+            trace.selected_camera_id,
+            trace.timings.total_ms,
+        )

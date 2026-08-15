@@ -1,0 +1,49 @@
+# MARC 2026 Stage 1 Runtime Participant image (server-only).
+#
+# Base: existing `marc-agent:local` (ROS 2 Humble + Python 3.10) so DDS / marc_sdk
+# stay identical to the verified baseline participant.
+# Adds the Vision stack that was already validated on A6000
+# (torch 2.9.1+cu128, ultralytics 8.4.115, CLIP).
+#
+# Do NOT use this file to modify the official Starter Kit compose.
+# Weights are NOT copied into the image — mount the existing server models dir.
+
+ARG BASE_IMAGE=marc-agent:local
+FROM ${BASE_IMAGE}
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV YOLO_AUTOINSTALL=false
+ENV RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+# Only the repo root. Adding /workspace/marc_sdk shadows stdlib `types`.
+ENV PYTHONPATH=/workspace
+
+# System libs commonly needed by OpenCV / torch wheels on Ubuntu 22.04.
+# tf2_ros is required by make_runtime_pose_provider (lazy-imported at runtime).
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3-pip \
+        python3-dev \
+        libgl1 \
+        libglib2.0-0 \
+        git \
+        ros-humble-tf2-ros \
+        ros-humble-tf2-py \
+        ros-humble-tf2-geometry-msgs \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /tmp/runtime-deps
+COPY runtime/requirements.runtime.txt /tmp/runtime-deps/requirements.runtime.txt
+
+# Install Vision deps into the same Python 3.10 that ROS Humble uses.
+# torch index must match the A6000-validated CUDA 12.8 build.
+RUN pip3 install --no-cache-dir --upgrade pip \
+    && pip3 install --no-cache-dir \
+        torch==2.9.1 torchvision==0.24.1 \
+        --index-url https://download.pytorch.org/whl/cu128 \
+    && pip3 install --no-cache-dir -r /tmp/runtime-deps/requirements.runtime.txt \
+    && rm -rf /tmp/runtime-deps /root/.cache/pip
+
+WORKDIR /workspace
+
+# Default to the team Stage 1 participant (not the demo MockVLA).
+# Compose overrides CMD for verify / smoke scripts.
+CMD ["python3", "-m", "agent.participant_app"]

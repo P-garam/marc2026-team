@@ -1,0 +1,64 @@
+# MARC 2026 — Stage 1 Runtime Participant (server-only, separate from Platform).
+#
+# Usage (on gpu_04 server, from the team worktree root):
+#   docker compose -f runtime/docker-compose.runtime.yml build
+#   docker compose -f runtime/docker-compose.runtime.yml run --rm runtime-verify
+#
+# Do NOT put MARC_TOKEN in this file. Do NOT start Practice here until Integration
+# explicitly runs the participant service.
+#
+# GPU: Rootless Docker on this host needs the same group mapping as Platform
+# (group_add: "65537"). Do not chmod /dev/nvidia* or change the daemon.
+
+services:
+  runtime-base: &runtime_base
+    build:
+      context: ..
+      dockerfile: runtime/Dockerfile.runtime
+      args:
+        BASE_IMAGE: marc-agent:local
+    image: marc-runtime:local
+    network_mode: host
+    runtime: nvidia
+    group_add:
+      - "65537"
+    environment:
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+      RMW_IMPLEMENTATION: rmw_fastrtps_cpp
+      ROS_DOMAIN_ID: "${ROS_DOMAIN_ID:-0}"
+      YOLO_AUTOINSTALL: "false"
+      # Repo root only — do not add /workspace/marc_sdk (shadows stdlib types).
+      PYTHONPATH: /workspace
+      # Credentials only when starting the real participant (next step).
+      MARC_TEAM_ID: "${MARC_TEAM_ID:-sovis}"
+      MARC_TOKEN: "${MARC_TOKEN:-}"
+    volumes:
+      # Live team code (feature/runtime-integration worktree on server).
+      - ..:/workspace:rw
+      # Reuse existing A6000-validated weights — do not duplicate into the image.
+      - ${VISION_MODELS_HOST:-/home/gpu_04/vision-a6000-smoke/models}:/workspace/models:ro
+      # Saved CCTV frames for Vision smoke (no Practice registration).
+      - ${VISION_FRAMES_HOST:-/home/gpu_04/vision-smoke-yeongjun}:/data/vision-frames:ro
+    working_dir: /workspace
+
+  # Import + GPU + unit-test dry-run (no MARC connect).
+  runtime-verify:
+    <<: *runtime_base
+    profiles: ["verify"]
+    entrypoint: ["/ros_entrypoint.sh"]
+    command: ["bash", "runtime/scripts/verify_runtime_env.sh"]
+
+  # One-shot Vision inference on a saved frame (no MARC connect).
+  runtime-vision-smoke:
+    <<: *runtime_base
+    profiles: ["vision-smoke"]
+    entrypoint: ["/ros_entrypoint.sh"]
+    command: ["python3", "runtime/scripts/smoke_vision_frame.py"]
+
+  # Real participant — DO NOT start in this preparation step.
+  runtime-participant:
+    <<: *runtime_base
+    profiles: ["participant"]
+    entrypoint: ["/ros_entrypoint.sh"]
+    command: ["python3", "-m", "agent.participant_app"]
