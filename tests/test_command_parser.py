@@ -104,6 +104,22 @@ class TestCommandParser(unittest.TestCase):
         self.assertIsInstance(data_dict, dict)
         self.assertEqual(data_dict["target"], "person")
         self.assertEqual(data_dict["landmark"], "bench")
+    def test_stage2_mug(self):
+        cmd = "Find the mug on the picnic table."
+        result = CommandParser.parse(cmd)
+        self.assertEqual(result.target, "mug")
+        self.assertEqual(result.landmark, "picnic_table")
+
+    def test_stage2_sunblock(self):
+        cmd = "Find the sunblock beside the picnic table."
+        result = CommandParser.parse(cmd)
+        self.assertEqual(result.target, "sunblock")
+        self.assertEqual(result.landmark, "picnic_table")
+
+    def test_unknown_target_fallback(self):
+        cmd = "zzzz qqqq"
+        result = CommandParser.parse(cmd)
+        self.assertEqual(result.target, "unknown")
 
 
 if __name__ == "__main__":
