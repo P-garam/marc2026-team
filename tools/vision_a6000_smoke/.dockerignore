@@ -1,0 +1,7 @@
+*
+!Dockerfile
+!run_smoke.py
+!run_target_stability.py
+!run_selected_camera_precise.py
+!run_lightweight_label_audit.py
+!target_stability_profiles.json

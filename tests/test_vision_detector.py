@@ -16,6 +16,7 @@ from agent.vision_detector import (
     DetectionBatch,
     InferencePreset,
     RGBFrame,
+    TiledInferenceConfig,
     VisionDetection,
     VisionDetectionBatch,
     YOLOEVisionDetector,
@@ -300,6 +301,90 @@ class YOLOEVisionDetectorTests(unittest.TestCase):
         self.assertEqual(
             [(call["conf"], call["imgsz"]) for call in model.predict_history],
             [(0.05, 320), (0.25, 960)],
+        )
+
+    def test_visual_prompt_alias_preserves_canonical_common_label(self):
+        model = FakeModel(
+            FakeResult(
+                FakeBoxes(),
+                names={0: "black thermos"},
+            )
+        )
+        detector = YOLOEVisionDetector(model=model)
+        preset = InferencePreset(
+            "tumbler-small-object",
+            ("black thermos",),
+            0.01,
+            960,
+            label_aliases=(("black thermos", "tumbler"),),
+        )
+
+        with tempfile.TemporaryDirectory() as folder:
+            local = detector.detect_local_with_preset(
+                self._image_file(folder),
+                preset,
+                source_id="rig_7_a",
+            )
+
+        common = local.to_common()
+        self.assertEqual(common.detections[0].label, "tumbler")
+        self.assertEqual(
+            common.detections[0].attributes,
+            {"prompt": "black thermos"},
+        )
+
+    def test_preset_rejects_alias_source_missing_from_prompts(self):
+        with self.assertRaisesRegex(ValueError, "must exist in prompts"):
+            InferencePreset(
+                "invalid-alias",
+                ("tumbler",),
+                0.1,
+                640,
+                label_aliases=(("black thermos", "tumbler"),),
+            )
+
+    def test_tiled_precise_restores_original_coordinates_and_deduplicates(self):
+        model = FakeModel(
+            [
+                FakeResult(
+                    FakeBoxes(
+                        xyxy=[[1.0, 0.0, 2.0, 2.0]],
+                        confidence=[0.8],
+                    ),
+                    orig_shape=(2, 2),
+                ),
+                FakeResult(
+                    FakeBoxes(
+                        xyxy=[[0.0, 0.0, 1.0, 2.0]],
+                        confidence=[0.7],
+                    ),
+                    orig_shape=(2, 2),
+                ),
+            ]
+        )
+        detector = YOLOEVisionDetector(prompts=("person",), model=model)
+        frame = RGBFrame(
+            camera_id="rig-selected",
+            width=3,
+            height=2,
+            data=bytes(3 * 2 * 3),
+            timestamp_sec=4.5,
+        )
+
+        batch = detector.detect_precise_tiled(
+            frame,
+            preset=InferencePreset("small-object", ("person",), 0.01, 960),
+            config=TiledInferenceConfig(tile_size=2, overlap=1, nms_iou=0.5),
+        )
+
+        self.assertEqual(batch.camera_id, "rig-selected")
+        self.assertEqual((batch.image_width, batch.image_height), (3, 2))
+        self.assertEqual(len(batch.detections), 1)
+        self.assertEqual(batch.detections[0].confidence, 0.8)
+        self.assertEqual(batch.detections[0].bbox, (1.0, 0.0, 2.0, 2.0))
+        self.assertEqual(len(model.predict_history), 2)
+        self.assertTrue(
+            all(call["source"].shape == (2, 2, 3) for call in model.predict_history)
         )
 
     def test_multi_camera_results_remain_separate(self):

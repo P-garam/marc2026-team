@@ -1,0 +1,46 @@
+{
+  "schema_version": "stage1-target-stability-manifest-v1",
+  "samples": [
+    {
+      "sample_id": "rt01-rig-1-a",
+      "scenario": "rt01_parking_tumbler",
+      "camera_id": "rig_1_a",
+      "image": "rt01_parking_tumbler/rig_1_a.ppm",
+      "targets": {
+        "tumbler": {
+          "present": true,
+          "expected_pixel": [205.5, 78.9]
+        },
+        "mug": {
+          "present": false
+        },
+        "sunblock": {
+          "present": false
+        },
+        "pencilcase": {
+          "present": false
+        }
+      }
+    },
+    {
+      "sample_id": "rt01-rig-1-b",
+      "scenario": "rt01_parking_tumbler",
+      "camera_id": "rig_1_b",
+      "image": "rt01_parking_tumbler/rig_1_b.ppm",
+      "targets": {
+        "tumbler": {
+          "present": false
+        },
+        "mug": {
+          "present": false
+        },
+        "sunblock": {
+          "present": false
+        },
+        "pencilcase": {
+          "present": false
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,41 @@
+name: marc-vision-a6000-smoke
+
+services:
+  vision-smoke:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: marc-vision-a6000-smoke:torch2.9.1-cu128
+    runtime: nvidia
+    group_add:
+      - "${VISION_GPU_GROUP_ID:-65537}"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    environment:
+      NVIDIA_VISIBLE_DEVICES: "all"
+      NVIDIA_DRIVER_CAPABILITIES: "compute,utility"
+      YOLO_AUTOINSTALL: "false"
+      PYTHONDONTWRITEBYTECODE: "1"
+      HOME: "/tmp"
+      YOLO_CONFIG_DIR: "/tmp/Ultralytics"
+      VISION_CAMERA_ID: "${VISION_CAMERA_ID:-rig_1_a}"
+      VISION_INPUT_PATH: "/input/${VISION_INPUT_FILE:-vision_headless_rig_1_a.ppm}"
+      VISION_REPEATS: "${VISION_REPEATS:-5}"
+      VISION_WARMUP: "${VISION_WARMUP:-1}"
+      VISION_NETWORK_MODE: "none"
+    network_mode: none
+    read_only: true
+    tmpfs:
+      # PyTorch/Triton may create executable CUDA caches under /tmp.
+      - /tmp:rw,nosuid,size=2g
+    shm_size: "2gb"
+    volumes:
+      - "${VISION_REPO_PATH:?set VISION_REPO_PATH}:/workspace:ro"
+      - "${VISION_MODEL_DIR:?set VISION_MODEL_DIR}:/models:ro"
+      - "${VISION_INPUT_DIR:?set VISION_INPUT_DIR}:/input:ro"
+      - "${VISION_OUTPUT_DIR:?set VISION_OUTPUT_DIR}:/output:rw"
