@@ -238,6 +238,47 @@ class TestTargetSelector(unittest.TestCase):
         self.assertIsNone(selected)
 
 
+    def test_select_camera_landmark_fallback(self):
+        # Target 'tumbler' is missing from all cameras. Landmark 'table' is present in cam_B.
+        parsed = ParsedCommand(raw_command="테이블 텀블러", target="tumbler", landmark="table")
+        batch_a = DetectionBatch(
+            camera_id="cam_A",
+            detections=[Detection(label="person", confidence=0.9, bbox=(10,10,50,50), camera_id="cam_A")]
+        )
+        batch_b = DetectionBatch(
+            camera_id="cam_B",
+            detections=[Detection(label="table", confidence=0.8, bbox=(10,10,50,50), camera_id="cam_B")]
+        )
+        batch_c = DetectionBatch(
+            camera_id="cam_C",
+            detections=[Detection(label="chair", confidence=0.9, bbox=(10,10,50,50), camera_id="cam_C")]
+        )
+        selected_cam = TargetSelector.select_camera(parsed, [batch_a, batch_b, batch_c])
+        self.assertIsNotNone(selected_cam)
+        self.assertEqual(selected_cam.camera_id, "cam_B")
+        self.assertIn("fallback to landmark 'table'", selected_cam.reason)
+
+    def test_select_camera_narrowing_fallback_to_all(self):
+        # Target 'tumbler' is present in cam_C. Landmark 'table' is missing from all cameras.
+        # narrow_cameras should fallback to all batches, allowing cam_C to be selected.
+        parsed = ParsedCommand(raw_command="테이블 텀블러", target="tumbler", landmark="table")
+        batch_a = DetectionBatch(
+            camera_id="cam_A",
+            detections=[Detection(label="person", confidence=0.9, bbox=(10,10,50,50), camera_id="cam_A")]
+        )
+        batch_b = DetectionBatch(
+            camera_id="cam_B",
+            detections=[Detection(label="chair", confidence=0.8, bbox=(10,10,50,50), camera_id="cam_B")]
+        )
+        batch_c = DetectionBatch(
+            camera_id="cam_C",
+            detections=[Detection(label="tumbler", confidence=0.9, bbox=(10,10,50,50), camera_id="cam_C")]
+        )
+        selected_cam = TargetSelector.select_camera(parsed, [batch_a, batch_b, batch_c])
+        self.assertIsNotNone(selected_cam)
+        self.assertEqual(selected_cam.camera_id, "cam_C")
+
+
 if __name__ == "__main__":
     unittest.main()
 
