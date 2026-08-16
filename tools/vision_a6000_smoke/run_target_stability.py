@@ -360,6 +360,21 @@ def summarize_results(
             candidate = sum(row["candidate_survives"] for row in all_positive)
             fp_cameras = sum(row["false_positive_count"] > 0 for row in negative)
             fp_detections = sum(row["false_positive_count"] for row in negative)
+            matched_confidences = []
+            for row in annotated_positive:
+                matched_index = row.get("matched_detection_index")
+                detections = row.get("detections", ())
+                if (
+                    row["target_match"] is True
+                    and matched_index is not None
+                    and 0 <= matched_index < len(detections)
+                ):
+                    matched_confidences.append(
+                        float(detections[matched_index]["confidence"])
+                    )
+            minimum_confidence = (
+                min(matched_confidences) if matched_confidences else None
+            )
             summary = {
                 "target": target,
                 "profile": profile.name,
@@ -384,6 +399,29 @@ def summarize_results(
                 "false_positive_detections": fp_detections,
                 "false_positive_camera_fraction": _rounded_ratio(
                     fp_cameras, len(negative)
+                ),
+                "matched_positive_confidences": [
+                    round(value, 6) for value in matched_confidences
+                ],
+                "matched_confidence_min": (
+                    None
+                    if minimum_confidence is None
+                    else round(minimum_confidence, 6)
+                ),
+                "matched_confidence_mean": (
+                    None
+                    if not matched_confidences
+                    else round(mean(matched_confidences), 6)
+                ),
+                "matched_confidence_max": (
+                    None
+                    if not matched_confidences
+                    else round(max(matched_confidences), 6)
+                ),
+                "minimum_threshold_margin": (
+                    None
+                    if minimum_confidence is None
+                    else round(minimum_confidence - profile.confidence, 6)
                 ),
                 "note": profile.note,
             }
@@ -428,6 +466,13 @@ def summarize_results(
                 "false_positive_camera_fraction": best[
                     "false_positive_camera_fraction"
                 ],
+                "matched_positive_confidences": best[
+                    "matched_positive_confidences"
+                ],
+                "matched_confidence_min": best["matched_confidence_min"],
+                "matched_confidence_mean": best["matched_confidence_mean"],
+                "matched_confidence_max": best["matched_confidence_max"],
+                "minimum_threshold_margin": best["minimum_threshold_margin"],
                 "note": "Candidate only; do not change the default preset automatically.",
             }
         else:
@@ -595,6 +640,10 @@ def render_markdown_report(payload: Mapping[str, Any]) -> str:
             [
                 "",
                 f"- Vision 판단: `{recommendation['status']}`",
+                "- 양성 confidence 분포: "
+                f"{_markdown_cell(recommendation.get('matched_positive_confidences'))}",
+                "- 최소 threshold 여유: "
+                f"{_markdown_cell(recommendation.get('minimum_threshold_margin'))}",
                 "- Selector alias 판단: 실제 다중 CCTV false positive 검토 후 별도 결정",
                 "",
             ]

@@ -226,7 +226,11 @@ class TargetStabilityAssessmentTests(unittest.TestCase):
                 "expectation": {"present": True},
                 "target_match": True,
                 "candidate_survives": True,
+                "matched_detection_index": 0,
                 "false_positive_count": 0,
+                "detections": [
+                    {"label": "tumbler", "confidence": 0.8, "bbox": [1, 2, 3, 4]}
+                ],
             },
             {
                 "target": "tumbler",
@@ -235,7 +239,9 @@ class TargetStabilityAssessmentTests(unittest.TestCase):
                 "expectation": {"present": False},
                 "target_match": False,
                 "candidate_survives": False,
+                "matched_detection_index": None,
                 "false_positive_count": 0,
+                "detections": [],
             },
         ]
 
@@ -247,6 +253,14 @@ class TargetStabilityAssessmentTests(unittest.TestCase):
         )
         self.assertTrue(
             report["completion"]["tumbler"]["multiple_cctv_tested"]
+        )
+        self.assertEqual(
+            report["recommendations"]["tumbler"]["matched_positive_confidences"],
+            [0.8],
+        )
+        self.assertEqual(
+            report["recommendations"]["tumbler"]["minimum_threshold_margin"],
+            0.7,
         )
 
         markdown = render_markdown_report(
