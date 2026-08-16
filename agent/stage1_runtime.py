@@ -43,6 +43,8 @@ class Stage1Timings:
     parser_ms: float = 0.0
     lightweight_ms: float = 0.0
     select_camera_ms: float = 0.0
+    mug_fresh_frame_ms: float = 0.0
+    refreshed_lightweight_ms: float = 0.0
     mug_camera_rescue_ms: float = 0.0
     precise_ms: float = 0.0
     select_target_ms: float = 0.0
@@ -75,6 +77,9 @@ class Stage1RunTrace:
     anchor_coord: Optional[List[float]] = None
     mug_camera_rescue_calls: int = 0
     used_mug_camera_rescue: bool = False
+    mug_fresh_frame_calls: int = 0
+    mug_refreshed_lightweight_calls: int = 0
+    used_refreshed_lightweight: bool = False
     mug_rescue_calls: int = 0
     used_mug_rescue: bool = False
     timings: Stage1Timings = field(default_factory=Stage1Timings)
@@ -290,7 +295,7 @@ class Stage1RuntimePipeline:
     def _run_mug_camera_rescue(
         self, frames: Sequence[RGBFrame]
     ) -> Sequence[DetectionBatch]:
-        """Run ``MUG_RESCUE_PRESET`` once across the current CCTV frame set."""
+        """Run ``MUG_RESCUE_PRESET`` once across the given CCTV frame subset."""
         if self._mug_camera_rescue_vision is not None:
             return self._mug_camera_rescue_vision(frames)
         if self._mug_rescue_vision is not None:
@@ -300,6 +305,32 @@ class Stage1RuntimePipeline:
             detector.detect_local_with_preset(frame, MUG_RESCUE_PRESET).to_common()
             for frame in frames
         ]
+
+    @staticmethod
+    def _landmark_candidate_camera_ids(
+        parsed: Any,
+        batches: Sequence[DetectionBatch],
+    ) -> List[str]:
+        """Cameras whose refreshed Lightweight saw the parsed landmark (order preserved)."""
+        landmark_raw = getattr(parsed, "landmark", None)
+        landmark = normalize_label(landmark_raw) if landmark_raw else ""
+        if not landmark or landmark == "unknown":
+            return []
+        candidates: List[str] = []
+        for batch in batches:
+            for det in batch.detections:
+                if normalize_label(det.label) == landmark:
+                    candidates.append(batch.camera_id)
+                    break
+        return candidates
+
+    @staticmethod
+    def _frames_for_camera_ids(
+        frames: Sequence[RGBFrame],
+        camera_ids: Sequence[str],
+    ) -> List[RGBFrame]:
+        by_id = {frame.camera_id: frame for frame in frames}
+        return [by_id[camera_id] for camera_id in camera_ids if camera_id in by_id]
 
     @staticmethod
     def _combine_same_camera_batches(
@@ -449,47 +480,114 @@ class Stage1RuntimePipeline:
         camera_selection = TargetSelector.select_camera(parsed, lightweight_batches)
         timings.select_camera_ms = (time.perf_counter() - t) * 1000.0
 
-        # Camera-selection mug rescue: only when initial select_camera fails for mug.
-        # Independent from precise-stage mug rescue (selected camera, later).
+        # Mug-only path when initial select_camera fails:
+        # 1) reacquire latest CCTV cache frames (do not reuse initial snapshot)
+        # 2) refreshed Lightweight once on the same detector instance
+        # 3) if still None → landmark-narrowed (or all) MUG_RESCUE_PRESET once
         if (
             camera_selection is None
             and normalize_label(parsed.target) == "mug"
-            and trace.mug_camera_rescue_calls == 0
+            and trace.mug_fresh_frame_calls == 0
         ):
+            t_fresh = time.perf_counter()
+            refreshed_frames = list(self._frame_provider(client))
+            timings.mug_fresh_frame_ms = (time.perf_counter() - t_fresh) * 1000.0
+            trace.mug_fresh_frame_calls = 1
             logger.info(
-                "camera-selection mug rescue start cameras=%d",
-                len(frames),
+                "fresh frame reacquisition cameras=%d latency_ms=%.1f",
+                len(refreshed_frames),
+                timings.mug_fresh_frame_ms,
             )
-            t_rescue = time.perf_counter()
-            rescue_batches = list(self._run_mug_camera_rescue(frames))
-            timings.mug_camera_rescue_ms = (time.perf_counter() - t_rescue) * 1000.0
-            trace.mug_camera_rescue_calls = 1
-            for batch in rescue_batches:
+
+            t_refresh = time.perf_counter()
+            refreshed_batches = list(self._run_lightweight(refreshed_frames))
+            timings.refreshed_lightweight_ms = (
+                time.perf_counter() - t_refresh
+            ) * 1000.0
+            trace.mug_refreshed_lightweight_calls = 1
+            logger.info(
+                "refreshed lightweight cameras=%d detections=%s latency_ms=%.1f",
+                len(refreshed_batches),
+                [len(batch.detections) for batch in refreshed_batches],
+                timings.refreshed_lightweight_ms,
+            )
+            for batch in refreshed_batches:
                 logger.info(
-                    "mug rescue detail camera=%s detections=%s",
+                    "refreshed lightweight detail camera=%s detections=%s",
                     batch.camera_id,
                     _detection_detail(batch),
                 )
-            lightweight_batches = self._merge_batches_by_camera(
-                lightweight_batches, rescue_batches
-            )
+
             t = time.perf_counter()
-            camera_selection = TargetSelector.select_camera(
-                parsed, lightweight_batches
-            )
+            camera_selection = TargetSelector.select_camera(parsed, refreshed_batches)
             timings.select_camera_ms += (time.perf_counter() - t) * 1000.0
             if camera_selection is not None:
-                trace.used_mug_camera_rescue = True
+                trace.used_refreshed_lightweight = True
+                lightweight_batches = list(refreshed_batches)
                 logger.info(
-                    "mug camera rescue selected camera=%s latency_ms=%.1f",
+                    "refreshed lightweight selected camera=%s",
                     camera_selection.camera_id,
-                    timings.mug_camera_rescue_ms,
                 )
-            else:
+            elif trace.mug_camera_rescue_calls == 0:
+                candidate_ids = self._landmark_candidate_camera_ids(
+                    parsed, refreshed_batches
+                )
+                if candidate_ids:
+                    rescue_frames = self._frames_for_camera_ids(
+                        refreshed_frames, candidate_ids
+                    )
+                    logger.info(
+                        "mug rescue landmark candidates=%s",
+                        candidate_ids,
+                    )
+                else:
+                    rescue_frames = list(refreshed_frames)
+                    logger.info(
+                        "mug rescue landmark candidates=[] "
+                        "falling back to all refreshed cameras=%d",
+                        len(rescue_frames),
+                    )
                 logger.info(
-                    "mug camera rescue produced no CameraSelection latency_ms=%.1f",
-                    timings.mug_camera_rescue_ms,
+                    "camera-selection mug rescue start cameras=%d",
+                    len(rescue_frames),
                 )
+                t_rescue = time.perf_counter()
+                rescue_batches = list(self._run_mug_camera_rescue(rescue_frames))
+                timings.mug_camera_rescue_ms = (
+                    time.perf_counter() - t_rescue
+                ) * 1000.0
+                trace.mug_camera_rescue_calls = 1
+                for batch in rescue_batches:
+                    logger.info(
+                        "mug rescue detail camera=%s detections=%s",
+                        batch.camera_id,
+                        _detection_detail(batch),
+                    )
+                # Final evidence is refreshed + rescue only (not the initial snapshot).
+                lightweight_batches = self._merge_batches_by_camera(
+                    refreshed_batches, rescue_batches
+                )
+                t = time.perf_counter()
+                camera_selection = TargetSelector.select_camera(
+                    parsed, lightweight_batches
+                )
+                timings.select_camera_ms += (time.perf_counter() - t) * 1000.0
+                if camera_selection is not None:
+                    trace.used_mug_camera_rescue = True
+                    logger.info(
+                        "mug camera rescue selected camera=%s "
+                        "candidates=%d latency_ms=%.1f",
+                        camera_selection.camera_id,
+                        len(rescue_frames),
+                        timings.mug_camera_rescue_ms,
+                    )
+                else:
+                    logger.info(
+                        "mug camera rescue produced no CameraSelection "
+                        "candidates=%d latency_ms=%.1f",
+                        len(rescue_frames),
+                        timings.mug_camera_rescue_ms,
+                    )
 
         if camera_selection is None:
             raise ResultBuildError(
@@ -499,10 +597,13 @@ class Stage1RuntimePipeline:
         trace.selected_camera_id = camera_selection.camera_id
         logger.info(
             "select_camera camera_id=%s score=%s reason=%s "
+            "mug_fresh_frame_calls=%d mug_refreshed_lightweight_calls=%d "
             "mug_camera_rescue_calls=%d used_mug_camera_rescue=%s",
             camera_selection.camera_id,
             camera_selection.score,
             camera_selection.reason,
+            trace.mug_fresh_frame_calls,
+            trace.mug_refreshed_lightweight_calls,
             trace.mug_camera_rescue_calls,
             trace.used_mug_camera_rescue,
         )
