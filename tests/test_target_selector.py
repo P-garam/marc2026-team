@@ -279,6 +279,27 @@ class TestTargetSelector(unittest.TestCase):
         self.assertEqual(selected_cam.camera_id, "cam_C")
 
 
+
+    def test_select_camera_landmark_narrowing_target_positive(self):
+        # target O / landmark X 카메라와 target X / landmark O 카메라가 같이 있을 때
+        # target 카메라가 유지되어야 함.
+        parsed = ParsedCommand(raw_command="테이블 위 텀블러", target="tumbler", landmark="table")
+        
+        # Cam A: Target O / Landmark X
+        batch_a = DetectionBatch(
+            camera_id="cam_A",
+            detections=[Detection(label="tumbler", confidence=0.9, bbox=(10,10,50,50), camera_id="cam_A")]
+        )
+        # Cam B: Target X / Landmark O
+        batch_b = DetectionBatch(
+            camera_id="cam_B",
+            detections=[Detection(label="table", confidence=0.8, bbox=(10,10,50,50), camera_id="cam_B")]
+        )
+        
+        selected_cam = TargetSelector.select_camera(parsed, [batch_a, batch_b])
+        self.assertIsNotNone(selected_cam)
+        self.assertEqual(selected_cam.camera_id, "cam_A")
+
 if __name__ == "__main__":
     unittest.main()
 

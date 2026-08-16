@@ -199,8 +199,20 @@ class TargetSelector:
         is not detected in any camera, falls back to the original full batches.
         """
         desired_landmark = normalize_label(parsed_command.landmark) if parsed_command.landmark else None
+        target_type = normalize_label(parsed_command.target) if parsed_command.target else None
+        
         if not desired_landmark:
             return batches
+            
+        # target-positive 카메라가 하나라도 있으면 기존 target 기반 selection을 그대로 사용
+        if target_type:
+            has_target = False
+            for batch in batches:
+                if batch.detections and any(normalize_label(det.label) == target_type for det in batch.detections):
+                    has_target = True
+                    break
+            if has_target:
+                return batches
 
         narrowed = []
         for batch in batches:
