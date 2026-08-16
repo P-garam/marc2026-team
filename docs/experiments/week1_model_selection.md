@@ -79,9 +79,16 @@ python -m unittest discover -s tests -p "test_vision_detector.py" -v
 
 ## 아직 해결되지 않은 문제
 
-- 학습 데이터 생성을 위해 `dataset-gen`을 사용하려면 듀얼부팅으로 Ubuntu 환경을
-  실행해야 하지만, 현재 SSD 여유 공간이 부족해 진행할 수 없습니다.
-- 실제 MARC CCTV 프레임과 핵심 클래스 라벨로 재평가해야 합니다.
+- 실제 학습 데이터 생성은 아직 시작하지 않았습니다. GPU 서버에서 Dataset Generator를
+  실행하기 전에 `marc-starter-kit`에서 `git pull`하여 주최 측의 최신 패치를 반영해야
+  합니다.
+- 주최 측 공지에 따르면 `mug`, `cracker_box`, `umbrella`, `pencilcase`, `sunblock`의
+  GT 라벨 및 랜덤 회전 문제가 수정되었습니다. 현재는 데이터 생성 전이므로 재수집할
+  데이터가 없으며, 추후 기존 버전으로 생성한 데이터가 생긴 경우 이 5개 객체만 다시
+  수집합니다.
+- 실제 MARC CCTV 프레임과 핵심 클래스 라벨로 재평가해야 합니다. 서버 환경을
+  2026.R02로 업데이트한 뒤, 동일한 이름의 landmark가 여러 CCTV에 존재하는
+  Stage 1 scorer 수정 사항이 반영된 practice score도 다시 확인해야 합니다.
 - YOLOE/Ultralytics의 AGPL-3.0 적용 범위를 팀 배포 방식에 맞게 검토해야 합니다.
 - 카메라 내부·외부 파라미터가 확정되기 전에는 대표 픽셀을 세계 좌표로
   변환할 수 없습니다.

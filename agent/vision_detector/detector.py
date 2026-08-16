@@ -13,6 +13,12 @@ from typing import Any, Iterable, Iterator, Mapping, Optional, Sequence
 from agent.schemas import DetectionBatch as CommonDetectionBatch
 
 from .image_adapter import RGBFrame
+from .tiling import (
+    TiledInferenceConfig,
+    deduplicate_detections,
+    generate_tile_bounds,
+    offset_detection,
+)
 from .types import Detection as VisionDetection
 from .types import DetectionBatch as VisionDetectionBatch
 
@@ -52,12 +58,17 @@ class InferencePreset:
     prompts: tuple[str, ...]
     confidence: float
     image_size: int
+    label_aliases: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
         name = self.name.strip()
         prompts = tuple(prompt.strip() for prompt in self.prompts if prompt.strip())
         confidence = float(self.confidence)
         image_size = int(self.image_size)
+        label_aliases = tuple(
+            (str(source).strip(), str(target).strip())
+            for source, target in self.label_aliases
+        )
 
         if not name:
             raise ValueError("preset name must not be empty")
@@ -67,11 +78,25 @@ class InferencePreset:
             raise ValueError("preset confidence must be from 0 to 1")
         if image_size <= 0:
             raise ValueError("preset image_size must be positive")
+        if any(not source or not target for source, target in label_aliases):
+            raise ValueError("preset label aliases must not be empty")
+        alias_sources = [source for source, _ in label_aliases]
+        if len(alias_sources) != len(set(alias_sources)):
+            raise ValueError("preset label alias sources must be unique")
+        unknown_sources = set(alias_sources).difference(prompts)
+        if unknown_sources:
+            raise ValueError("preset label alias sources must exist in prompts")
 
         object.__setattr__(self, "name", name)
         object.__setattr__(self, "prompts", prompts)
         object.__setattr__(self, "confidence", confidence)
         object.__setattr__(self, "image_size", image_size)
+        object.__setattr__(self, "label_aliases", label_aliases)
+
+    def canonical_label(self, model_label: str) -> str:
+        """Return the shared target label for a visual prompt label."""
+
+        return dict(self.label_aliases).get(model_label, model_label)
 
 
 DEFAULT_LIGHTWEIGHT_PRESET = InferencePreset(
@@ -298,6 +323,72 @@ class YOLOEVisionDetector:
             timestamp_sec=timestamp_sec,
         ).to_common()
 
+    def detect_precise_tiled(
+        self,
+        frame: RGBFrame,
+        preset: InferencePreset,
+        config: Optional[TiledInferenceConfig] = None,
+    ) -> CommonDetectionBatch:
+        """Run small-object precise detection on one selected CCTV frame.
+
+        Camera Selection remains outside Vision. This method accepts exactly
+        one ``RGBFrame`` so a caller cannot accidentally merge camera results.
+        """
+
+        return self.detect_local_tiled(
+            frame=frame,
+            preset=preset,
+            config=config,
+        ).to_common()
+
+    def detect_local_tiled(
+        self,
+        frame: RGBFrame,
+        preset: InferencePreset,
+        config: Optional[TiledInferenceConfig] = None,
+    ) -> VisionDetectionBatch:
+        """Run tiled inference and restore every box to original coordinates."""
+
+        if not isinstance(frame, RGBFrame):
+            raise TypeError("tiled precise detection requires an RGBFrame")
+        selected_config = config or TiledInferenceConfig()
+        rgb = frame.to_ndarray()
+        detections: list[VisionDetection] = []
+        inference_ms = 0.0
+
+        for x1, y1, x2, y2 in generate_tile_bounds(
+            frame.width,
+            frame.height,
+            selected_config,
+        ):
+            tile_rgb = rgb[y1:y2, x1:x2, :].copy()
+            tile_frame = RGBFrame(
+                camera_id=frame.camera_id,
+                width=x2 - x1,
+                height=y2 - y1,
+                data=tile_rgb.tobytes(),
+                timestamp_sec=frame.timestamp_sec,
+            )
+            batch = self.detect_local_with_preset(tile_frame, preset)
+            inference_ms += batch.inference_ms or 0.0
+            detections.extend(
+                offset_detection(detection, x1, y1)
+                for detection in batch.detections
+            )
+
+        return VisionDetectionBatch(
+            source_id=frame.camera_id,
+            image_width=frame.width,
+            image_height=frame.height,
+            detections=deduplicate_detections(
+                detections,
+                selected_config.nms_iou,
+            ),
+            model_name="YOLOE-26N-Seg",
+            inference_ms=round(inference_ms, 3),
+            timestamp_sec=frame.timestamp_sec,
+        )
+
     def detect_many(
         self,
         frames: Sequence[RGBFrame],
@@ -390,14 +481,21 @@ class YOLOEVisionDetector:
             for bbox, score, class_index in zip(
                 coordinates, scores, class_indexes
             ):
+                prompt_label = _label_for(names, int(class_index))
+                canonical_label = preset.canonical_label(prompt_label)
                 detections.append(
                     VisionDetection(
-                        label=_label_for(names, int(class_index)),
+                        label=canonical_label,
                         confidence=float(score),
                         bbox=_restore_bbox(
                             bbox,
                             coordinate_shape=coordinate_shape,
                             original_shape=original_shape,
+                        ),
+                        prompt=(
+                            prompt_label
+                            if prompt_label != canonical_label
+                            else None
                         ),
                     )
                 )
