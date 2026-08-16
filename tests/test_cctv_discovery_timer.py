@@ -183,6 +183,120 @@ class TestCctvCallbackGroupIsolation(unittest.TestCase):
             self.assertIsInstance(group, MutuallyExclusiveCallbackGroup)
 
 
+class TestCctvGroundHeightPreSubscribe(unittest.TestCase):
+    def test_ground_height_only_discovers_and_provisions_all_subs(self) -> None:
+        client, node = _wired_client()
+        prefix = client.topics.env_cctv_prefix
+        node._topics = [
+            (f"{prefix}rig_1_a/ground_height", ["std_msgs/msg/Float32"]),
+            (f"{prefix}rig_2_b/ground_height", ["std_msgs/msg/Float32"]),
+        ]
+
+        client._discover_cctv()
+
+        self.assertEqual(client.list_cctv(), ["rig_1_a", "rig_2_b"])
+        image_topics = {
+            s["topic"] for s in node.subscriptions if str(s["topic"]).endswith("/image")
+        }
+        info_topics = {
+            s["topic"] for s in node.subscriptions if str(s["topic"]).endswith("/info")
+        }
+        height_topics = {
+            s["topic"]
+            for s in node.subscriptions
+            if str(s["topic"]).endswith("/ground_height")
+        }
+        self.assertEqual(
+            image_topics,
+            {
+                client.topics.env_cctv_image("rig_1_a"),
+                client.topics.env_cctv_image("rig_2_b"),
+            },
+        )
+        self.assertEqual(
+            info_topics,
+            {
+                client.topics.env_cctv_info("rig_1_a"),
+                client.topics.env_cctv_info("rig_2_b"),
+            },
+        )
+        self.assertEqual(
+            height_topics,
+            {
+                client.topics.env_cctv_ground_height("rig_1_a"),
+                client.topics.env_cctv_ground_height("rig_2_b"),
+            },
+        )
+        for sub in node.subscriptions:
+            if str(sub["topic"]).startswith(prefix):
+                self.assertIs(sub["callback_group"], client._cctv_cb_group)
+
+    def test_publisher_late_does_not_duplicate_subscriptions(self) -> None:
+        client, node = _wired_client()
+        prefix = client.topics.env_cctv_prefix
+        node._topics = [
+            (f"{prefix}rig_1_a/ground_height", ["std_msgs/msg/Float32"]),
+        ]
+        client._discover_cctv()
+        first_count = len(node.subscriptions)
+
+        node._topics = [
+            (f"{prefix}rig_1_a/ground_height", ["std_msgs/msg/Float32"]),
+            (f"{prefix}rig_1_a/image", ["sensor_msgs/msg/Image"]),
+            (f"{prefix}rig_1_a/info", ["sensor_msgs/msg/CameraInfo"]),
+        ]
+        client._discover_cctv()
+
+        self.assertEqual(len(node.subscriptions), first_count)
+        self.assertEqual(client.list_cctv(), ["rig_1_a"])
+        self.assertEqual(
+            sum(1 for s in node.subscriptions if s["topic"] == client.topics.env_cctv_image("rig_1_a")),
+            1,
+        )
+
+    def test_suffixes_canonicalize_to_same_camera_id(self) -> None:
+        client, node = _wired_client()
+        prefix = client.topics.env_cctv_prefix
+        node._topics = [
+            (f"{prefix}rig_1_a/image", ["sensor_msgs/msg/Image"]),
+            (f"{prefix}rig_1_a/info", ["sensor_msgs/msg/CameraInfo"]),
+            (f"{prefix}rig_1_a/ground_height", ["std_msgs/msg/Float32"]),
+            (f"{prefix}nested/bad/ground_height", ["std_msgs/msg/Float32"]),
+            (f"{prefix}rig_1_a/extra_meta", ["std_msgs/msg/String"]),
+            ("/other/ns/cctv/rig_9_z/ground_height", ["std_msgs/msg/Float32"]),
+        ]
+
+        client._discover_cctv()
+
+        self.assertEqual(client.list_cctv(), ["rig_1_a"])
+        self.assertEqual(
+            sum(1 for s in node.subscriptions if str(s["topic"]).endswith("/image")),
+            1,
+        )
+
+    def test_camera_id_parser_rejects_unrelated_remainders(self) -> None:
+        client, _node = _wired_client()
+        prefix = client.topics.env_cctv_prefix
+        self.assertEqual(
+            client._cctv_camera_id_from_topic(f"{prefix}rig_1_a/ground_height"),
+            "rig_1_a",
+        )
+        self.assertEqual(
+            client._cctv_camera_id_from_topic(f"{prefix}rig_1_a/info"),
+            "rig_1_a",
+        )
+        self.assertEqual(
+            client._cctv_camera_id_from_topic(f"{prefix}rig_1_a/image"),
+            "rig_1_a",
+        )
+        self.assertIsNone(
+            client._cctv_camera_id_from_topic(f"{prefix}foo/bar/ground_height")
+        )
+        self.assertIsNone(
+            client._cctv_camera_id_from_topic(f"{prefix}rig_1_a/unexpected")
+        )
+
+
 class TestExecutorConcurrencyFloor(unittest.TestCase):
     def test_executor_num_threads_is_exactly_four(self) -> None:
         self.assertEqual(MARCClient._executor_num_threads(), 4)

@@ -84,14 +84,14 @@ class TestWaitForCctvFrames(unittest.TestCase):
 
         frames = wait_for_cctv_frames(
             client,
-            timeout_s=5.0,
+            timeout_s=8.0,
             poll_interval_s=0.1,
             monotonic=clock.monotonic,
             sleep=sleep,
         )
         self.assertEqual([frame.camera_id for frame in frames], ["rig_1_a", "rig_2_b"])
         self.assertGreater(client.list_calls, 1)
-        self.assertLess(clock.now, 5.0)
+        self.assertLess(clock.now, 8.0)
 
     def test_b_cameras_known_but_images_arrive_later(self):
         client = _FakeCctvClient()
@@ -106,7 +106,7 @@ class TestWaitForCctvFrames(unittest.TestCase):
 
         frames = wait_for_cctv_frames(
             client,
-            timeout_s=5.0,
+            timeout_s=8.0,
             poll_interval_s=0.1,
             monotonic=clock.monotonic,
             sleep=sleep,
@@ -146,16 +146,17 @@ class TestWaitForCctvFrames(unittest.TestCase):
         self.assertEqual([frame.camera_id for frame in frames], ["rig_1_a"])
         self.assertGreaterEqual(clock.now, 0.25)
 
-    def test_e_cold_start_frames_after_3s_before_5s_default_succeeds(self):
-        """Regression: 3s was too tight after discovery phase + first Isaac frame."""
+    def test_e_cold_start_frames_after_5s_before_8s_default_succeeds(self):
+        """Regression: first Isaac frames can arrive after the old 5s budget."""
         client = _FakeCctvClient()
+        client.set_cameras(["rig_1_a", "rig_2_b"])
         clock = _FakeClock()
 
         def sleep(seconds: float) -> None:
             clock.sleep(seconds)
-            if clock.now >= 3.2 and not client._cameras:
-                client.set_cameras(["rig_1_a"])
+            if clock.now >= 6.2:
                 client.set_image("rig_1_a", _rgb_message())
+                client.set_image("rig_2_b", _rgb_message())
 
         frames = wait_for_cctv_frames(
             client,
@@ -164,15 +165,35 @@ class TestWaitForCctvFrames(unittest.TestCase):
             monotonic=clock.monotonic,
             sleep=sleep,
         )
-        self.assertEqual(len(frames), 1)
-        self.assertGreater(clock.now, 3.0)
-        self.assertLess(clock.now, 5.0)
+        self.assertEqual([frame.camera_id for frame in frames], ["rig_1_a", "rig_2_b"])
+        self.assertGreater(clock.now, 5.0)
+        self.assertLess(clock.now, 8.0)
 
-    def test_production_default_timeout_is_five_seconds(self):
+    def test_f_all_discovered_frames_return_immediately(self):
+        """Ready as soon as every discovered camera has a frame (N not hardcoded)."""
+        client = _FakeCctvClient()
+        camera_ids = [f"cam_{i}" for i in range(4)]
+        client.set_cameras(camera_ids)
+        for camera_id in camera_ids:
+            client.set_image(camera_id, _rgb_message())
+        clock = _FakeClock()
+
+        frames = wait_for_cctv_frames(
+            client,
+            timeout_s=8.0,
+            poll_interval_s=0.1,
+            monotonic=clock.monotonic,
+            sleep=clock.sleep,
+        )
+        self.assertEqual([frame.camera_id for frame in frames], camera_ids)
+        self.assertEqual(clock.now, 0.0)
+        self.assertEqual(clock.sleeps, [])
+
+    def test_production_default_timeout_is_eight_seconds(self):
         import inspect
 
         default = inspect.signature(wait_for_cctv_frames).parameters["timeout_s"].default
-        self.assertEqual(default, 5.0)
+        self.assertEqual(default, 8.0)
 
     def test_collect_cctv_frames_oneshot_unchanged(self):
         client = _FakeCctvClient()

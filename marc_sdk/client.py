@@ -628,35 +628,70 @@ class MARCClient:
 
     # -- Sensor callbacks --
 
-    def _discover_cctv(self):
+    _CCTV_TOPIC_SUFFIXES = ("/image", "/info", "/ground_height")
+
+    def _cctv_camera_id_from_topic(self, name: str):
+        """Return camera_id if ``name`` is a known CCTV leaf topic, else None.
+
+        READY-phase ``ground_height`` (and ``info`` / ``image``) all identify the
+        same camera. Reject nested remainders so unrelated topics under the CCTV
+        prefix are not treated as cameras.
+        """
         prefix = self.topics.env_cctv_prefix
-        for name, _types in self._node.get_topic_names_and_types():
-            if not name.startswith(prefix):
+        if not name.startswith(prefix):
+            return None
+        remainder = name[len(prefix):]
+        for suffix in self._CCTV_TOPIC_SUFFIXES:
+            if not remainder.endswith(suffix):
                 continue
-            remainder = name[len(prefix):]
-            if remainder.endswith("/image"):
-                cid = remainder[:-len("/image")]
-                if cid and cid not in self._cctv_subs:
-                    self._cctv_subs.add(cid)
-                    # Same group as the discovery timer: Image cache must progress
-                    # while Stage 1 holds the mission callback group.
-                    self._node.create_subscription(
-                        Image, name,
-                        lambda m, c=cid: self._cache_cctv_image(c, m), P.QOS_IMAGE,
-                        callback_group=self._cctv_cb_group,
-                    )
-                    self._node.create_subscription(
-                        CameraInfo, self.topics.env_cctv_info(cid),
-                        lambda m, c=cid: self._cache_cctv_info(c, m), P.QOS_IMAGE,
-                        callback_group=self._cctv_cb_group,
-                    )
-                    self._node.create_subscription(
-                        Float32, self.topics.env_cctv_ground_height(cid),
-                        lambda m, c=cid: self._cache_cctv_ground_height(c, m),
-                        P.QOS_TRANSIENT,
-                        callback_group=self._cctv_cb_group,
-                    )
-                    self._log("[SUB] CCTV %s", cid)
+            cid = remainder[: -len(suffix)]
+            if cid and "/" not in cid:
+                return cid
+        return None
+
+    def _provision_cctv_subscriptions(self, cid: str) -> None:
+        """Create Image/CameraInfo/ground_height subs once per camera_id.
+
+        Safe to call before the Image publisher exists (DDS matches later).
+        """
+        with self._lock:
+            if cid in self._cctv_subs:
+                return
+            self._cctv_subs.add(cid)
+        # Subscriptions outside the lock: create_subscription must not run
+        # while holding the sensor cache lock.
+        self._node.create_subscription(
+            Image, self.topics.env_cctv_image(cid),
+            lambda m, c=cid: self._cache_cctv_image(c, m), P.QOS_IMAGE,
+            callback_group=self._cctv_cb_group,
+        )
+        self._node.create_subscription(
+            CameraInfo, self.topics.env_cctv_info(cid),
+            lambda m, c=cid: self._cache_cctv_info(c, m), P.QOS_IMAGE,
+            callback_group=self._cctv_cb_group,
+        )
+        self._node.create_subscription(
+            Float32, self.topics.env_cctv_ground_height(cid),
+            lambda m, c=cid: self._cache_cctv_ground_height(c, m),
+            P.QOS_TRANSIENT,
+            callback_group=self._cctv_cb_group,
+        )
+        self._log("[SUB] CCTV %s", cid)
+
+    def _discover_cctv(self):
+        """Discover cameras from any CCTV leaf topic and pre-subscribe.
+
+        Platform exposes ``ground_height`` while READY (before ``/image``
+        publishers). Pre-creating Image subscriptions removes discover→subscribe
+        latency from the Stage 1 mission critical path.
+        """
+        found = set()
+        for name, _types in self._node.get_topic_names_and_types():
+            cid = self._cctv_camera_id_from_topic(name)
+            if cid is not None:
+                found.add(cid)
+        for cid in sorted(found):
+            self._provision_cctv_subscriptions(cid)
 
     def _cache_cctv_image(self, cid, msg):
         with self._lock:
