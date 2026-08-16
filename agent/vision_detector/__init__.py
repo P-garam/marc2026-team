@@ -11,6 +11,7 @@ from .detector import (
     YOLOEVisionDetector,
 )
 from .image_adapter import RGBFrame, ROSImageAdapter
+from .rescue import MUG_RESCUE_PRESET
 from .tiling import TiledInferenceConfig
 from .evaluation import (
     CameraLatencySummary,
@@ -42,6 +43,7 @@ __all__ = [
     "InferencePreset",
     "LatencyInput",
     "LatencyReport",
+    "MUG_RESCUE_PRESET",
     "RGBFrame",
     "ROSImageAdapter",
     "TiledInferenceConfig",

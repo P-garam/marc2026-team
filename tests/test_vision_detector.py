@@ -15,6 +15,7 @@ from agent.vision_detector import (
     Detection,
     DetectionBatch,
     InferencePreset,
+    MUG_RESCUE_PRESET,
     RGBFrame,
     TiledInferenceConfig,
     VisionDetection,
@@ -303,6 +304,49 @@ class YOLOEVisionDetectorTests(unittest.TestCase):
             [(0.05, 320), (0.25, 960)],
         )
 
+    def test_mug_rescue_uses_explicit_preset_and_common_contract(self):
+        model = FakeModel(
+            FakeResult(
+                FakeBoxes(
+                    xyxy=[[695.0, 181.0, 714.0, 200.0]],
+                    confidence=[0.32],
+                ),
+                names={0: "red mug"},
+            )
+        )
+        detector = YOLOEVisionDetector(model=model)
+
+        with tempfile.TemporaryDirectory() as folder:
+            local = detector.detect_local_with_preset(
+                self._image_file(folder),
+                MUG_RESCUE_PRESET,
+                source_id="rig_1_a",
+            )
+
+        common = local.to_common()
+        self.assertEqual(MUG_RESCUE_PRESET.prompts, ("red mug",))
+        self.assertEqual(MUG_RESCUE_PRESET.image_size, 1280)
+        self.assertEqual(MUG_RESCUE_PRESET.confidence, 0.25)
+        self.assertEqual(model.predict_arguments["imgsz"], 1280)
+        self.assertEqual(model.predict_arguments["conf"], 0.25)
+        self.assertEqual(common.camera_id, "rig_1_a")
+        self.assertEqual(common.detections[0].camera_id, "rig_1_a")
+        self.assertEqual(common.detections[0].label, "mug")
+        self.assertEqual(common.detections[0].confidence, 0.32)
+        self.assertEqual(
+            common.detections[0].bbox,
+            (695.0, 181.0, 714.0, 200.0),
+        )
+        self.assertEqual(
+            common.detections[0].attributes,
+            {"prompt": "red mug"},
+        )
+        self.assertEqual(
+            (DEFAULT_LIGHTWEIGHT_PRESET.image_size,
+             DEFAULT_LIGHTWEIGHT_PRESET.confidence),
+            (416, 0.10),
+        )
+
     def test_visual_prompt_alias_preserves_canonical_common_label(self):
         model = FakeModel(
             FakeResult(
@@ -385,6 +429,49 @@ class YOLOEVisionDetectorTests(unittest.TestCase):
         self.assertEqual(len(model.predict_history), 2)
         self.assertTrue(
             all(call["source"].shape == (2, 2, 3) for call in model.predict_history)
+        )
+
+    def test_selected_camera_tiled_precise_preserves_alias_and_common_contract(self):
+        model = FakeModel(
+            FakeResult(
+                FakeBoxes(
+                    xyxy=[[0.0, 0.0, 1.0, 1.0]],
+                    confidence=[0.25],
+                ),
+                orig_shape=(2, 2),
+                names={0: "black thermos"},
+            )
+        )
+        detector = YOLOEVisionDetector(model=model)
+        frame = RGBFrame(
+            camera_id="rig-selected",
+            width=2,
+            height=2,
+            data=bytes(2 * 2 * 3),
+        )
+        preset = InferencePreset(
+            "selected-camera-tumbler",
+            ("black thermos",),
+            0.01,
+            960,
+            label_aliases=(("black thermos", "tumbler"),),
+        )
+
+        batch = detector.detect_precise_tiled(
+            frame,
+            preset=preset,
+            config=TiledInferenceConfig(tile_size=2, overlap=0),
+        )
+
+        self.assertIsInstance(batch, DetectionBatch)
+        self.assertEqual(batch.camera_id, "rig-selected")
+        self.assertEqual((batch.image_width, batch.image_height), (2, 2))
+        self.assertEqual(batch.detections[0].camera_id, "rig-selected")
+        self.assertEqual(batch.detections[0].label, "tumbler")
+        self.assertEqual(batch.detections[0].bbox, (0.0, 0.0, 1.0, 1.0))
+        self.assertEqual(
+            batch.detections[0].attributes,
+            {"prompt": "black thermos"},
         )
 
     def test_multi_camera_results_remain_separate(self):
