@@ -42,6 +42,7 @@ import time
 
 import rclpy
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+from rclpy.clock import Clock, ClockType
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 
@@ -436,8 +437,15 @@ class MARCClient:
             callback_group=self._handshake_cb_group,
         )
         n.create_subscription(String, t.ops_team_notification, self._on_notification, P.QOS_RELIABLE)
-        # dynamic CCTV discovery
-        n.create_timer(2.0, self._discover_cctv)
+        # Dynamic CCTV discovery must use wall/steady time: the participant node
+        # sets use_sim_time=True for nav/manipulation pacing, but Isaac can make
+        # 2 sim-seconds span many wall-seconds. A ROS-time timer then delays
+        # first Image subscriptions past Stage 1 mission start.
+        n.create_timer(
+            2.0,
+            self._discover_cctv,
+            clock=Clock(clock_type=ClockType.STEADY_TIME),
+        )
         # world_pose / occupancy (Stage 2 nav assistance)
         n.create_subscription(PoseStamped, t.robot("world_pose"), self._on_world_pose, P.QOS_RELIABLE)
         n.create_subscription(OccupancyGrid, t.env_map_occupancy, self._on_occupancy, P.QOS_TRANSIENT)

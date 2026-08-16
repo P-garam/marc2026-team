@@ -48,6 +48,48 @@ class _Node:
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         pass
 
+    def create_subscription(self, *args: Any, **kwargs: Any) -> Any:
+        return None
+
+    def create_timer(
+        self,
+        timer_period_sec: float,
+        callback: Any,
+        callback_group: Any = None,
+        clock: Any = None,
+    ) -> Any:
+        return None
+
+    def create_publisher(self, *args: Any, **kwargs: Any) -> Any:
+        return None
+
+    def get_logger(self) -> Any:
+        class _Logger:
+            def info(self, *a: Any, **k: Any) -> None:
+                pass
+
+            def warning(self, *a: Any, **k: Any) -> None:
+                pass
+
+            def error(self, *a: Any, **k: Any) -> None:
+                pass
+
+        return _Logger()
+
+    def get_topic_names_and_types(self) -> list:
+        return []
+
+
+class _ClockType:
+    SYSTEM_TIME = "SYSTEM_TIME"
+    STEADY_TIME = "STEADY_TIME"
+    ROS_TIME = "ROS_TIME"
+
+
+class _Clock:
+    def __init__(self, *, clock_type: Any = None) -> None:
+        self.clock_type = clock_type
+
 
 class _Executor:
     def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -92,6 +134,13 @@ def install_offline_ros_stubs() -> bool:
 
             cbg_mod.MutuallyExclusiveCallbackGroup = _CallbackGroup
             cbg_mod.ReentrantCallbackGroup = _CallbackGroup
+        if "rclpy.clock" not in sys.modules:
+            clock_mod = _module("rclpy.clock")
+            clock_mod.ClockType = _ClockType
+            clock_mod.Clock = _Clock
+        node_mod = sys.modules.get("rclpy.node")
+        if node_mod is not None and not hasattr(node_mod.Node, "create_timer"):
+            node_mod.Node = _Node
         return True
 
     rclpy = _module("rclpy", is_package=True)
@@ -108,6 +157,10 @@ def install_offline_ros_stubs() -> bool:
 
     node_mod = _module("rclpy.node")
     node_mod.Node = _Node
+
+    clock_mod = _module("rclpy.clock")
+    clock_mod.ClockType = _ClockType
+    clock_mod.Clock = _Clock
 
     exec_mod = _module("rclpy.executors")
     exec_mod.MultiThreadedExecutor = _Executor
