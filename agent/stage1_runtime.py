@@ -43,6 +43,7 @@ class Stage1Timings:
     parser_ms: float = 0.0
     lightweight_ms: float = 0.0
     select_camera_ms: float = 0.0
+    mug_camera_rescue_ms: float = 0.0
     precise_ms: float = 0.0
     select_target_ms: float = 0.0
     ct_ms: float = 0.0
@@ -72,6 +73,8 @@ class Stage1RunTrace:
     anchor_is_fallback: Optional[bool] = None
     target_coord: Optional[List[float]] = None
     anchor_coord: Optional[List[float]] = None
+    mug_camera_rescue_calls: int = 0
+    used_mug_camera_rescue: bool = False
     mug_rescue_calls: int = 0
     used_mug_rescue: bool = False
     timings: Stage1Timings = field(default_factory=Stage1Timings)
@@ -85,6 +88,15 @@ IntrinsicsProvider = Callable[[Any, str], CameraIntrinsics]
 LightweightVisionFn = Callable[[Sequence[RGBFrame]], Sequence[DetectionBatch]]
 PreciseVisionFn = Callable[[RGBFrame], DetectionBatch]
 MugRescueVisionFn = Callable[[RGBFrame], DetectionBatch]
+MugCameraRescueVisionFn = Callable[[Sequence[RGBFrame]], Sequence[DetectionBatch]]
+
+
+def _detection_detail(batch: DetectionBatch) -> list[tuple[str, str, float]]:
+    """Concise (canonical, raw, confidence) tuples for smoke logs."""
+    return [
+        (normalize_label(det.label), det.label, round(float(det.confidence), 3))
+        for det in batch.detections
+    ]
 
 
 def collect_cctv_frames(client: Any) -> List[RGBFrame]:
@@ -216,6 +228,7 @@ class Stage1RuntimePipeline:
         lightweight_vision: Optional[LightweightVisionFn] = None,
         precise_vision: Optional[PreciseVisionFn] = None,
         mug_rescue_vision: Optional[MugRescueVisionFn] = None,
+        mug_camera_rescue_vision: Optional[MugCameraRescueVisionFn] = None,
     ) -> None:
         self._detector = detector
         self._pose_provider = pose_provider
@@ -227,6 +240,7 @@ class Stage1RuntimePipeline:
         self._lightweight_vision = lightweight_vision
         self._precise_vision = precise_vision
         self._mug_rescue_vision = mug_rescue_vision
+        self._mug_camera_rescue_vision = mug_camera_rescue_vision
         self.last_trace: Optional[Stage1RunTrace] = None
 
     @classmethod
@@ -273,6 +287,20 @@ class Stage1RuntimePipeline:
         detector = self._ensure_detector()
         return detector.detect_local_with_preset(frame, MUG_RESCUE_PRESET).to_common()
 
+    def _run_mug_camera_rescue(
+        self, frames: Sequence[RGBFrame]
+    ) -> Sequence[DetectionBatch]:
+        """Run ``MUG_RESCUE_PRESET`` once across the current CCTV frame set."""
+        if self._mug_camera_rescue_vision is not None:
+            return self._mug_camera_rescue_vision(frames)
+        if self._mug_rescue_vision is not None:
+            return [self._mug_rescue_vision(frame) for frame in frames]
+        detector = self._ensure_detector()
+        return [
+            detector.detect_local_with_preset(frame, MUG_RESCUE_PRESET).to_common()
+            for frame in frames
+        ]
+
     @staticmethod
     def _combine_same_camera_batches(
         primary: DetectionBatch,
@@ -280,8 +308,8 @@ class Stage1RuntimePipeline:
     ) -> DetectionBatch:
         """Keep primary frame metadata; append secondary detections (same camera).
 
-        Used so mug rescue detections can re-enter ``select_target`` without
-        dropping landmark detections already found by the normal precise pass.
+        Used so mug rescue detections can re-enter ``select_target`` /
+        ``select_camera`` without dropping landmark detections already found.
         """
         if primary.camera_id != secondary.camera_id:
             raise ResultBuildError(
@@ -295,6 +323,33 @@ class Stage1RuntimePipeline:
             image_height=primary.image_height,
             detections=tuple(primary.detections) + tuple(secondary.detections),
         )
+
+    @classmethod
+    def _merge_batches_by_camera(
+        cls,
+        original: Sequence[DetectionBatch],
+        rescue: Sequence[DetectionBatch],
+    ) -> List[DetectionBatch]:
+        """Append rescue detections onto matching original camera batches."""
+        by_id = {batch.camera_id: batch for batch in original}
+        for rescue_batch in rescue:
+            existing = by_id.get(rescue_batch.camera_id)
+            if existing is None:
+                by_id[rescue_batch.camera_id] = rescue_batch
+            else:
+                by_id[rescue_batch.camera_id] = cls._combine_same_camera_batches(
+                    existing, rescue_batch
+                )
+        ordered: List[DetectionBatch] = []
+        seen: set[str] = set()
+        for batch in original:
+            ordered.append(by_id[batch.camera_id])
+            seen.add(batch.camera_id)
+        for rescue_batch in rescue:
+            if rescue_batch.camera_id not in seen:
+                ordered.append(by_id[rescue_batch.camera_id])
+                seen.add(rescue_batch.camera_id)
+        return ordered
 
     def run(
         self,
@@ -383,10 +438,59 @@ class Stage1RuntimePipeline:
             len(lightweight_batches),
             [len(batch.detections) for batch in lightweight_batches],
         )
+        for batch in lightweight_batches:
+            logger.info(
+                "lightweight detail camera=%s detections=%s",
+                batch.camera_id,
+                _detection_detail(batch),
+            )
 
         t = time.perf_counter()
         camera_selection = TargetSelector.select_camera(parsed, lightweight_batches)
         timings.select_camera_ms = (time.perf_counter() - t) * 1000.0
+
+        # Camera-selection mug rescue: only when initial select_camera fails for mug.
+        # Independent from precise-stage mug rescue (selected camera, later).
+        if (
+            camera_selection is None
+            and normalize_label(parsed.target) == "mug"
+            and trace.mug_camera_rescue_calls == 0
+        ):
+            logger.info(
+                "camera-selection mug rescue start cameras=%d",
+                len(frames),
+            )
+            t_rescue = time.perf_counter()
+            rescue_batches = list(self._run_mug_camera_rescue(frames))
+            timings.mug_camera_rescue_ms = (time.perf_counter() - t_rescue) * 1000.0
+            trace.mug_camera_rescue_calls = 1
+            for batch in rescue_batches:
+                logger.info(
+                    "mug rescue detail camera=%s detections=%s",
+                    batch.camera_id,
+                    _detection_detail(batch),
+                )
+            lightweight_batches = self._merge_batches_by_camera(
+                lightweight_batches, rescue_batches
+            )
+            t = time.perf_counter()
+            camera_selection = TargetSelector.select_camera(
+                parsed, lightweight_batches
+            )
+            timings.select_camera_ms += (time.perf_counter() - t) * 1000.0
+            if camera_selection is not None:
+                trace.used_mug_camera_rescue = True
+                logger.info(
+                    "mug camera rescue selected camera=%s latency_ms=%.1f",
+                    camera_selection.camera_id,
+                    timings.mug_camera_rescue_ms,
+                )
+            else:
+                logger.info(
+                    "mug camera rescue produced no CameraSelection latency_ms=%.1f",
+                    timings.mug_camera_rescue_ms,
+                )
+
         if camera_selection is None:
             raise ResultBuildError(
                 "select_camera returned no CameraSelection",
@@ -394,10 +498,13 @@ class Stage1RuntimePipeline:
             )
         trace.selected_camera_id = camera_selection.camera_id
         logger.info(
-            "select_camera camera_id=%s score=%s reason=%s",
+            "select_camera camera_id=%s score=%s reason=%s "
+            "mug_camera_rescue_calls=%d used_mug_camera_rescue=%s",
             camera_selection.camera_id,
             camera_selection.score,
             camera_selection.reason,
+            trace.mug_camera_rescue_calls,
+            trace.used_mug_camera_rescue,
         )
 
         # Precise Vision must re-run on the selected camera — do not reuse lightweight batch.
