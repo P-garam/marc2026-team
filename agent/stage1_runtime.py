@@ -24,9 +24,14 @@ from agent.coordinate_transformer import (
     transform_selected_target,
 )
 from agent.result_builder import ResultBuildError, build_grounding_result
-from agent.schemas import DetectionBatch
+from agent.schemas import DetectionBatch, normalize_label
 from agent.target_selector.selector import TargetSelector
-from agent.vision_detector import RGBFrame, ROSImageAdapter, YOLOEVisionDetector
+from agent.vision_detector import (
+    MUG_RESCUE_PRESET,
+    RGBFrame,
+    ROSImageAdapter,
+    YOLOEVisionDetector,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +72,8 @@ class Stage1RunTrace:
     anchor_is_fallback: Optional[bool] = None
     target_coord: Optional[List[float]] = None
     anchor_coord: Optional[List[float]] = None
+    mug_rescue_calls: int = 0
+    used_mug_rescue: bool = False
     timings: Stage1Timings = field(default_factory=Stage1Timings)
     failure: Optional[str] = None
     result: Optional[GroundingResult] = None
@@ -77,6 +84,7 @@ PreciseFrameProvider = Callable[[Any, str], RGBFrame]
 IntrinsicsProvider = Callable[[Any, str], CameraIntrinsics]
 LightweightVisionFn = Callable[[Sequence[RGBFrame]], Sequence[DetectionBatch]]
 PreciseVisionFn = Callable[[RGBFrame], DetectionBatch]
+MugRescueVisionFn = Callable[[RGBFrame], DetectionBatch]
 
 
 def collect_cctv_frames(client: Any) -> List[RGBFrame]:
@@ -133,6 +141,7 @@ class Stage1RuntimePipeline:
         intrinsics_provider: Optional[IntrinsicsProvider] = None,
         lightweight_vision: Optional[LightweightVisionFn] = None,
         precise_vision: Optional[PreciseVisionFn] = None,
+        mug_rescue_vision: Optional[MugRescueVisionFn] = None,
     ) -> None:
         self._detector = detector
         self._pose_provider = pose_provider
@@ -141,6 +150,7 @@ class Stage1RuntimePipeline:
         self._intrinsics_provider = intrinsics_provider or fetch_intrinsics
         self._lightweight_vision = lightweight_vision
         self._precise_vision = precise_vision
+        self._mug_rescue_vision = mug_rescue_vision
         self.last_trace: Optional[Stage1RunTrace] = None
 
     @classmethod
@@ -179,6 +189,36 @@ class Stage1RuntimePipeline:
             return self._precise_vision(frame)
         detector = self._ensure_detector()
         return detector.detect_precise(frame)
+
+    def _run_mug_rescue(self, frame: RGBFrame) -> DetectionBatch:
+        """Run opt-in ``MUG_RESCUE_PRESET`` on one already-selected camera frame."""
+        if self._mug_rescue_vision is not None:
+            return self._mug_rescue_vision(frame)
+        detector = self._ensure_detector()
+        return detector.detect_local_with_preset(frame, MUG_RESCUE_PRESET).to_common()
+
+    @staticmethod
+    def _combine_same_camera_batches(
+        primary: DetectionBatch,
+        secondary: DetectionBatch,
+    ) -> DetectionBatch:
+        """Keep primary frame metadata; append secondary detections (same camera).
+
+        Used so mug rescue detections can re-enter ``select_target`` without
+        dropping landmark detections already found by the normal precise pass.
+        """
+        if primary.camera_id != secondary.camera_id:
+            raise ResultBuildError(
+                "cannot combine DetectionBatch from different cameras: "
+                f"{primary.camera_id!r} != {secondary.camera_id!r}",
+                which="camera_id",
+            )
+        return DetectionBatch(
+            camera_id=primary.camera_id,
+            image_width=primary.image_width,
+            image_height=primary.image_height,
+            detections=tuple(primary.detections) + tuple(secondary.detections),
+        )
 
     def run(
         self,
@@ -305,6 +345,43 @@ class Stage1RuntimePipeline:
         t = time.perf_counter()
         selected = TargetSelector.select_target(parsed, precise_batch)
         timings.select_target_ms = (time.perf_counter() - t) * 1000.0
+
+        # Mug rescue is opt-in and one-shot: only after normal precise/select_target
+        # fails, and only on the already-selected camera (never whole-CCTV).
+        if (
+            selected is None
+            and normalize_label(parsed.target) == "mug"
+            and trace.mug_rescue_calls == 0
+        ):
+            logger.info(
+                "mug rescue: normal select_target miss; "
+                "running MUG_RESCUE_PRESET on camera_id=%s",
+                camera_selection.camera_id,
+            )
+            t_rescue = time.perf_counter()
+            rescue_batch = self._run_mug_rescue(precise_frame)
+            timings.precise_ms += (time.perf_counter() - t_rescue) * 1000.0
+            trace.mug_rescue_calls = 1
+            if rescue_batch.camera_id != camera_selection.camera_id:
+                raise ResultBuildError(
+                    "mug rescue batch camera_id does not match CameraSelection: "
+                    f"{rescue_batch.camera_id!r} != {camera_selection.camera_id!r}",
+                    which="camera_id",
+                )
+            precise_batch = self._combine_same_camera_batches(
+                precise_batch, rescue_batch
+            )
+            trace.precise_detection_count = len(precise_batch.detections)
+            t = time.perf_counter()
+            selected = TargetSelector.select_target(parsed, precise_batch)
+            timings.select_target_ms += (time.perf_counter() - t) * 1000.0
+            if selected is not None:
+                trace.used_mug_rescue = True
+                logger.info(
+                    "mug rescue: select_target recovered label=%s",
+                    selected.detection.label,
+                )
+
         if selected is None:
             raise ResultBuildError(
                 "select_target returned no SelectedTarget",
@@ -318,11 +395,14 @@ class Stage1RuntimePipeline:
         )
         trace.representative_pixel = selected.representative_pixel
         logger.info(
-            "select_target label=%s landmark_label=%s pixel=%s score=%s",
+            "select_target label=%s landmark_label=%s pixel=%s score=%s "
+            "mug_rescue_calls=%d used_mug_rescue=%s",
             selected.detection.label,
             trace.selected_landmark_label,
             selected.representative_pixel,
             selected.selection_score,
+            trace.mug_rescue_calls,
+            trace.used_mug_rescue,
         )
 
         t = time.perf_counter()

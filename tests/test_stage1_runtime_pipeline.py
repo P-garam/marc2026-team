@@ -52,9 +52,11 @@ def _pipeline(
     *,
     lightweight: Sequence[DetectionBatch],
     precise: DetectionBatch,
+    mug_rescue: DetectionBatch | None = None,
 ) -> Stage1RuntimePipeline:
     light_calls: List[int] = []
     precise_calls: List[str] = []
+    mug_rescue_calls: List[str] = []
 
     def frame_provider(_client):
         return [_frame(batch.camera_id) for batch in lightweight]
@@ -71,16 +73,26 @@ def _pipeline(
         # Precise must be a distinct batch object path — never return lightweight.
         return precise
 
+    def mug_rescue_vision(frame: RGBFrame):
+        mug_rescue_calls.append(frame.camera_id)
+        assert mug_rescue is not None
+        return mug_rescue
+
     pipeline = Stage1RuntimePipeline(
-        pose_provider=make_mock_pose_provider(camera_ids=[CAM, precise.camera_id]),
+        pose_provider=make_mock_pose_provider(
+            camera_ids=[CAM, precise.camera_id]
+            + ([mug_rescue.camera_id] if mug_rescue is not None else [])
+        ),
         frame_provider=frame_provider,
         precise_frame_provider=precise_frame_provider,
         intrinsics_provider=lambda _c, _id: INTRINSICS,
         lightweight_vision=lightweight_vision,
         precise_vision=precise_vision,
+        mug_rescue_vision=mug_rescue_vision if mug_rescue is not None else None,
     )
     pipeline._light_calls = light_calls  # type: ignore[attr-defined]
     pipeline._precise_calls = precise_calls  # type: ignore[attr-defined]
+    pipeline._mug_rescue_calls = mug_rescue_calls  # type: ignore[attr-defined]
     return pipeline
 
 
@@ -309,6 +321,169 @@ class TestStage1RuntimeCameraIdMismatch(unittest.TestCase):
         with self.assertRaises(ResultBuildError) as ctx:
             pipeline.run(command, client=object())
         self.assertEqual(ctx.exception.which, "camera_id")
+
+
+class TestStage1RuntimeMugRescue(unittest.TestCase):
+    def test_person_normal_path_never_calls_mug_rescue(self):
+        command = "Find the person near the bench."
+        light = _batch(
+            CAM,
+            [
+                Detection(
+                    label="person",
+                    confidence=0.9,
+                    bbox=(100.0, 100.0, 200.0, 300.0),
+                    camera_id=CAM,
+                    representative_pixel=(150.0, 300.0),
+                ),
+                Detection(
+                    label="bench",
+                    confidence=0.85,
+                    bbox=(300.0, 300.0, 500.0, 450.0),
+                    camera_id=CAM,
+                ),
+            ],
+        )
+        precise = light
+        # If rescue were wrongly invoked, this would fail on missing mug_rescue batch.
+        pipeline = _pipeline(lightweight=[light], precise=precise)
+        result = pipeline.run(command, client=object())
+        self.assertEqual(result.target_type, "person")
+        self.assertEqual(pipeline._precise_calls, [CAM])
+        self.assertEqual(pipeline._mug_rescue_calls, [])
+        self.assertEqual(pipeline.last_trace.mug_rescue_calls, 0)
+        self.assertFalse(pipeline.last_trace.used_mug_rescue)
+
+    def test_mug_normal_success_skips_rescue(self):
+        command = "Find the mug on the picnic table."
+        light = _batch(
+            CAM,
+            [
+                Detection(
+                    label="red mug",
+                    confidence=0.9,
+                    bbox=(100.0, 100.0, 200.0, 200.0),
+                    camera_id=CAM,
+                    representative_pixel=(150.0, 200.0),
+                ),
+                Detection(
+                    label="picnic table",
+                    confidence=0.85,
+                    bbox=(300.0, 300.0, 500.0, 450.0),
+                    camera_id=CAM,
+                ),
+            ],
+        )
+        precise = light
+        unused_rescue = _batch(
+            CAM,
+            [
+                Detection(
+                    label="mug",
+                    confidence=0.99,
+                    bbox=(100.0, 100.0, 200.0, 200.0),
+                    camera_id=CAM,
+                    representative_pixel=(150.0, 200.0),
+                ),
+            ],
+        )
+        pipeline = _pipeline(
+            lightweight=[light], precise=precise, mug_rescue=unused_rescue
+        )
+        result = pipeline.run(command, client=object())
+        self.assertEqual(result.target_type, "mug")
+        self.assertEqual(pipeline._mug_rescue_calls, [])
+        self.assertEqual(pipeline.last_trace.mug_rescue_calls, 0)
+        self.assertFalse(pipeline.last_trace.used_mug_rescue)
+
+    def test_mug_precise_miss_triggers_rescue_once_on_selected_camera(self):
+        command = "Find the mug on the picnic table."
+        light = _batch(
+            CAM,
+            [
+                Detection(
+                    label="picnic table",
+                    confidence=0.9,
+                    bbox=(300.0, 300.0, 500.0, 450.0),
+                    camera_id=CAM,
+                ),
+            ],
+        )
+        # Normal precise sees landmark only — select_target misses mug.
+        precise = light
+        rescue = _batch(
+            CAM,
+            [
+                Detection(
+                    label="mug",
+                    confidence=0.32,
+                    bbox=(695.0, 181.0, 714.0, 200.0),
+                    camera_id=CAM,
+                    representative_pixel=(704.0, 200.0),
+                    attributes={"prompt": "red mug"},
+                ),
+            ],
+        )
+        pipeline = _pipeline(lightweight=[light], precise=precise, mug_rescue=rescue)
+        result = pipeline.run(command, client=object())
+
+        self.assertEqual(result.target_type, "mug")
+        self.assertEqual(result.camera_id, CAM)
+        self.assertEqual(pipeline._precise_calls, [CAM])
+        self.assertEqual(pipeline._mug_rescue_calls, [CAM])
+        self.assertEqual(pipeline.last_trace.mug_rescue_calls, 1)
+        self.assertTrue(pipeline.last_trace.used_mug_rescue)
+        # Landmark from precise is preserved for downstream select_target.
+        self.assertEqual(pipeline.last_trace.selected_landmark_label, "picnic table")
+
+    def test_mug_rescue_failure_does_not_retry_or_fake_target(self):
+        command = "Find the mug on the picnic table."
+        light = _batch(
+            CAM,
+            [
+                Detection(
+                    label="picnic table",
+                    confidence=0.9,
+                    bbox=(300.0, 300.0, 500.0, 450.0),
+                    camera_id=CAM,
+                ),
+            ],
+        )
+        precise = light
+        empty_rescue = _batch(CAM, [])
+        pipeline = _pipeline(
+            lightweight=[light], precise=precise, mug_rescue=empty_rescue
+        )
+        with self.assertRaises(ResultBuildError) as ctx:
+            pipeline.run(command, client=object())
+        self.assertEqual(ctx.exception.which, "target_selection")
+        self.assertEqual(pipeline._mug_rescue_calls, [CAM])
+        self.assertEqual(pipeline.last_trace.mug_rescue_calls, 1)
+        self.assertFalse(pipeline.last_trace.used_mug_rescue)
+
+    def test_camera_selection_failure_never_runs_mug_rescue(self):
+        command = "Find the mug on the picnic table."
+        # No detections → select_camera returns None before precise/rescue.
+        empty = _batch(CAM, [])
+        rescue = _batch(
+            CAM,
+            [
+                Detection(
+                    label="mug",
+                    confidence=0.9,
+                    bbox=(100.0, 100.0, 200.0, 200.0),
+                    camera_id=CAM,
+                    representative_pixel=(150.0, 200.0),
+                ),
+            ],
+        )
+        pipeline = _pipeline(lightweight=[empty], precise=empty, mug_rescue=rescue)
+        with self.assertRaises(ResultBuildError) as ctx:
+            pipeline.run(command, client=object())
+        self.assertEqual(ctx.exception.which, "camera_selection")
+        self.assertEqual(pipeline._precise_calls, [])
+        self.assertEqual(pipeline._mug_rescue_calls, [])
+        self.assertEqual(pipeline.last_trace.mug_rescue_calls, 0)
 
 
 if __name__ == "__main__":
