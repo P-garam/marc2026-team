@@ -662,12 +662,12 @@ class MARCClient:
         # while holding the sensor cache lock.
         self._node.create_subscription(
             Image, self.topics.env_cctv_image(cid),
-            lambda m, c=cid: self._cache_cctv_image(c, m), P.QOS_IMAGE,
+            lambda m, c=cid: self._cache_cctv_image(c, m), P.QOS_CCTV,
             callback_group=self._cctv_cb_group,
         )
         self._node.create_subscription(
             CameraInfo, self.topics.env_cctv_info(cid),
-            lambda m, c=cid: self._cache_cctv_info(c, m), P.QOS_IMAGE,
+            lambda m, c=cid: self._cache_cctv_info(c, m), P.QOS_CCTV,
             callback_group=self._cctv_cb_group,
         )
         self._node.create_subscription(

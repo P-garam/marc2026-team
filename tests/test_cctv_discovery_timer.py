@@ -15,8 +15,10 @@ import offline_ros_stubs  # noqa: E402,F401
 
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.clock import Clock, ClockType
+from rclpy.qos import DurabilityPolicy, ReliabilityPolicy
 from std_msgs.msg import String
 
+from marc_sdk import protocol as P
 from marc_sdk.client import MARCClient
 
 
@@ -31,10 +33,14 @@ class _RecordingNode:
     def create_subscription(self, *args: Any, **kwargs: Any) -> Any:
         msg_type = args[0] if args else None
         topic = args[1] if len(args) > 1 else None
+        qos = kwargs.get("qos")
+        if qos is None and len(args) > 3:
+            qos = args[3]
         self.subscriptions.append(
             {
                 "msg_type": msg_type,
                 "topic": topic,
+                "qos": qos,
                 "args": args,
                 "kwargs": kwargs,
                 "callback_group": kwargs.get("callback_group"),
@@ -295,6 +301,58 @@ class TestCctvGroundHeightPreSubscribe(unittest.TestCase):
         self.assertIsNone(
             client._cctv_camera_id_from_topic(f"{prefix}rig_1_a/unexpected")
         )
+
+
+class TestCctvReliableQos(unittest.TestCase):
+    def test_image_and_camera_info_use_reliable_volatile_cctv_qos(self) -> None:
+        client, node = _wired_client()
+        prefix = client.topics.env_cctv_prefix
+        node._topics = [
+            (f"{prefix}rig_1_a/ground_height", ["std_msgs/msg/Float32"]),
+        ]
+        client._discover_cctv()
+
+        image = next(
+            s
+            for s in node.subscriptions
+            if s["topic"] == client.topics.env_cctv_image("rig_1_a")
+        )
+        info = next(
+            s
+            for s in node.subscriptions
+            if s["topic"] == client.topics.env_cctv_info("rig_1_a")
+        )
+        for sub in (image, info):
+            self.assertIs(sub["qos"], P.QOS_CCTV)
+            self.assertEqual(sub["qos"].reliability, ReliabilityPolicy.RELIABLE)
+            self.assertEqual(sub["qos"].durability, DurabilityPolicy.VOLATILE)
+            self.assertEqual(sub["qos"].history, P.QOS_IMAGE.history)
+            self.assertEqual(sub["qos"].depth, P.QOS_IMAGE.depth)
+
+    def test_ground_height_keeps_transient_qos(self) -> None:
+        client, node = _wired_client()
+        prefix = client.topics.env_cctv_prefix
+        node._topics = [
+            (f"{prefix}rig_1_a/ground_height", ["std_msgs/msg/Float32"]),
+        ]
+        client._discover_cctv()
+
+        height = next(
+            s
+            for s in node.subscriptions
+            if s["topic"] == client.topics.env_cctv_ground_height("rig_1_a")
+        )
+        self.assertIs(height["qos"], P.QOS_TRANSIENT)
+        self.assertIsNot(height["qos"], P.QOS_CCTV)
+        self.assertIsNot(height["qos"], P.QOS_IMAGE)
+
+    def test_global_qos_image_remains_best_effort(self) -> None:
+        """Robot/sensor Image path must keep BEST_EFFORT; only CCTV uses QOS_CCTV."""
+        self.assertEqual(P.QOS_IMAGE.reliability, ReliabilityPolicy.BEST_EFFORT)
+        self.assertEqual(P.QOS_IMAGE.durability, DurabilityPolicy.VOLATILE)
+        self.assertEqual(P.QOS_IMAGE.depth, 1)
+        self.assertEqual(P.QOS_CCTV.reliability, ReliabilityPolicy.RELIABLE)
+        self.assertIsNot(P.QOS_CCTV, P.QOS_IMAGE)
 
 
 class TestExecutorConcurrencyFloor(unittest.TestCase):
