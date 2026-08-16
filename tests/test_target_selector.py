@@ -213,6 +213,22 @@ class TestTargetSelector(unittest.TestCase):
         )
         self.assertEqual(TargetSelector.select_target(parsed_sunblock, batch_sunblock).detection.label, "small white bottle")
 
+        # test black thermos -> tumbler
+        parsed_tumbler = ParsedCommand(raw_command="텀블러", target="tumbler")
+        batch_tumbler = DetectionBatch(
+            camera_id="cam_01",
+            detections=[Detection(label="black thermos", confidence=1.0, bbox=(0,0,10,10), camera_id="cam_01")]
+        )
+        self.assertEqual(TargetSelector.select_target(parsed_tumbler, batch_tumbler).detection.label, "black thermos")
+
+        # test small red and white pouch -> pencilcase
+        parsed_pencilcase = ParsedCommand(raw_command="필통", target="pencilcase")
+        batch_pencilcase = DetectionBatch(
+            camera_id="cam_01",
+            detections=[Detection(label="small red and white pouch", confidence=1.0, bbox=(0,0,10,10), camera_id="cam_01")]
+        )
+        self.assertEqual(TargetSelector.select_target(parsed_pencilcase, batch_pencilcase).detection.label, "small red and white pouch")
+
     def test_target_candidate_filtering(self):
         parsed = ParsedCommand(raw_command="사람", target="person")
         batch = DetectionBatch(
