@@ -41,6 +41,7 @@ import threading
 import time
 
 import rclpy
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 
@@ -133,9 +134,16 @@ class MARCClient:
         self._registered = False
         self._register_event = threading.Event()
         # challenge-response session authentication state
-        self._client_nonce = ""        # regenerated on each connect()
+        self._client_nonce = ""        # regenerated on each connect() / refresh
         self._session_key = ""         # expiring key issued via SESSION_ACK
         self._session_expires_at = None
+        self._handshake_in_progress = False
+        self._proof_published = False
+        self._session_lock = threading.Lock()
+        # Cleared after PROOF (Platform may drop the old key) until ACK or failure.
+        self._auth_ready = threading.Event()
+        self._auth_ready.set()
+        self._handshake_cb_group = None
         self._seq = 0
         self._seq_lock = threading.Lock()
         self._stage2_thread = None
@@ -270,10 +278,16 @@ class MARCClient:
         # HELLO re-publishes -> the platform reuses the same challenge, making the
         # handshake idempotent.)
         self._registered = False
+        self._handshake_in_progress = False
+        self._proof_published = False
+        self._auth_ready.set()
         self._register_event.clear()
         self._client_nonce = secrets.token_hex(16)
 
         self._node = _ParticipantNode(self, self._node_name)
+        # Default node callback group is mutually exclusive. Response must be in
+        # a separate group so a blocking mission handler can still receive ACK.
+        self._handshake_cb_group = MutuallyExclusiveCallbackGroup()
         self._setup_publishers()
         self._setup_subscribers()
 
@@ -284,16 +298,123 @@ class MARCClient:
         )
         self._spin_thread.start()
 
-        # HELLO re-publish loop (until ack is received)
-        deadline = time.time() + timeout
         self._log("[REGISTER] starting handshake to %s", self.topics.ops_register)
+        if self._run_handshake(timeout, register_period):
+            self._log("[ACK] registration succeeded (team_id=%s, session issued)", self.team_id)
+            return True
+        self._log_warn("[REGISTER] no SESSION_ACK within %.0fs - check token/runtime", timeout)
+        return False
+
+    def _run_handshake(self, timeout: float, register_period: float) -> bool:
+        """Publish HELLO until SESSION_ACK or timeout. Does not create ROS objects."""
+        deadline = time.time() + timeout
         while time.time() < deadline:
             self._publish_hello()
             if self._register_event.wait(register_period):
-                self._log("[ACK] registration succeeded (team_id=%s, session issued)", self.team_id)
                 return True
-        self._log_warn("[REGISTER] no SESSION_ACK within %.0fs - check token/runtime", timeout)
         return False
+
+    def session_remaining_s(self):
+        """Wall-clock seconds until ``expires_at``, or None if unknown.
+
+        Uses ``time.time()`` (not sim time). ``expires_at`` is the platform's
+        unix timestamp from SESSION_ACK.
+        """
+        expires = self._session_expires_at
+        if expires is None:
+            return None
+        try:
+            return float(expires) - time.time()
+        except (TypeError, ValueError):
+            return None
+
+    def refresh_session(self, timeout: float = 30.0, register_period: float = 2.0) -> bool:
+        """Re-run HELLO/CHALLENGE/PROOF/ACK on the existing ROS transport.
+
+        Does not create a node, executor, or spin thread. Does not call
+        ``connect()``. Client ``_seq`` is not reset.
+
+        After PROOF the platform may drop the previous session_key, so
+        authenticated requests are blocked until ACK or failure.
+        """
+        if self._node is None or getattr(self, "_pub_register", None) is None:
+            self._log_warn("[SESSION] refresh skipped: transport not ready")
+            return False
+
+        with self._session_lock:
+            if self._handshake_in_progress:
+                already = True
+            else:
+                already = False
+                self._handshake_in_progress = True
+                self._proof_published = False
+                self._register_event.clear()
+                self._client_nonce = secrets.token_hex(16)
+
+        if already:
+            self._log("[SESSION] refresh already in progress; waiting")
+            return self._register_event.wait(timeout)
+
+        self._log("[SESSION] session refresh started")
+        try:
+            ok = self._run_handshake(timeout, register_period)
+        except Exception:
+            with self._session_lock:
+                self._handshake_in_progress = False
+                self._auth_ready.set()
+            raise
+
+        if not ok:
+            with self._session_lock:
+                self._handshake_in_progress = False
+                self._auth_ready.set()
+            self._log_warn("[SESSION] session refresh timed out")
+            return False
+
+        remaining = self.session_remaining_s()
+        rem_txt = "unknown" if remaining is None else ("%.1f" % remaining)
+        self._log(
+            "[SESSION] session refresh succeeded expires_at=%s remaining_s=%s",
+            self._session_expires_at, rem_txt,
+        )
+        return True
+
+    def ensure_fresh_session(self, margin_s: float = 5400.0) -> bool:
+        """Refresh when remaining wall-clock time is below ``margin_s``.
+
+        Default margin is 5400s (90 min): one observed no-submit RT wait is
+        ~82 min wall-clock against a 7200s session TTL.
+        """
+        remaining = self.session_remaining_s()
+        if remaining is not None and remaining >= float(margin_s):
+            return True
+        if remaining is None:
+            self._log_warn("[SESSION] remaining unknown; attempting refresh")
+        else:
+            self._log(
+                "[SESSION] remaining_s=%.1f below margin_s=%.1f; refreshing",
+                remaining, float(margin_s),
+            )
+        if self.refresh_session():
+            return True
+        remaining_after = self.session_remaining_s()
+        unsafe = (
+            self._proof_published
+            or remaining_after is None
+            or remaining_after <= 0
+        )
+        if unsafe:
+            self._log_warn(
+                "[SESSION] session refresh failed; "
+                "mission processing cannot safely submit"
+            )
+            return False
+        self._log_warn(
+            "[SESSION] session refresh failed; existing session still has "
+            "remaining_s=%.1f",
+            remaining_after,
+        )
+        return True
 
     def _setup_publishers(self):
         t = self.topics
@@ -310,7 +431,10 @@ class MARCClient:
         t = self.topics
         n = self._node
         n.create_subscription(String, t.ops_announce, self._on_announce, P.QOS_RELIABLE)
-        n.create_subscription(String, t.ops_team_response, self._on_response, P.QOS_TRANSIENT)
+        n.create_subscription(
+            String, t.ops_team_response, self._on_response, P.QOS_TRANSIENT,
+            callback_group=self._handshake_cb_group,
+        )
         n.create_subscription(String, t.ops_team_notification, self._on_notification, P.QOS_RELIABLE)
         # dynamic CCTV discovery
         n.create_timer(2.0, self._discover_cctv)
@@ -343,6 +467,10 @@ class MARCClient:
             "payload": {"team_id": self.team_id, "server_nonce": server_nonce,
                         "proof": proof},
         }, ensure_ascii=False)
+        # Platform may drop the previous session as soon as PROOF is accepted.
+        with self._session_lock:
+            self._proof_published = True
+            self._auth_ready.clear()
         self._pub_register.publish(msg)
 
     # -- Receive callbacks (executor thread) --
@@ -381,21 +509,33 @@ class MARCClient:
         # CHALLENGE/ACK from the previous session is delivered as retained. If the
         # client_nonce echoed by the platform differs from the current connect's,
         # it is stale and discarded (if there is no echo -> old version -> allowed).
+        # Refresh is stricter for handshake messages only: nonce echo is required
+        # so a retained ACK cannot be treated as success. SCORE/REVEAL must still
+        # be processed while a refresh is in progress.
         _cn = payload.get("client_nonce")
-        if _cn and _cn != self._client_nonce:
-            return
+        if mid in (P.MSG_SESSION_CHALLENGE, P.MSG_SESSION_ACK):
+            if self._handshake_in_progress:
+                if not _cn or _cn != self._client_nonce:
+                    return
+            elif _cn and _cn != self._client_nonce:
+                return
         if mid == P.MSG_SESSION_CHALLENGE:
             # Received handshake step 2 -> compute proof and publish step 3.
             server_nonce = payload.get("server_nonce")
-            if server_nonce and not self._registered:
+            if server_nonce and (not self._registered or self._handshake_in_progress):
                 self._publish_proof(server_nonce)
         elif mid == P.MSG_SESSION_ACK:
             if payload.get("status") == "ok":
-                self._session_key = payload.get("session_key", "")
-                self._session_expires_at = payload.get("expires_at")
-                if not self._session_key:
+                key = payload.get("session_key", "")
+                expires_at = payload.get("expires_at")
+                with self._session_lock:
+                    self._session_key = key
+                    self._session_expires_at = expires_at
+                    self._registered = True
+                    self._handshake_in_progress = False
+                    self._auth_ready.set()
+                if not key:
                     self._log_warn("[ACK] session_key missing - check runtime version")
-                self._registered = True
                 self._register_event.set()
             else:
                 self._log_warn("[ACK] registration failed: %s", payload.get("status_message"))
@@ -517,12 +657,20 @@ class MARCClient:
             return self._seq
 
     def _publish_request(self, msg_id, payload) -> int:
-        seq = self._next_seq()
+        # After PROOF the previous session_key may already be gone on the
+        # platform. Wait until ACK installs the new key (or refresh fails).
+        if not self._auth_ready.wait(35.0):
+            raise RuntimeError(
+                "session handshake in critical phase; authenticated request blocked"
+            )
+        with self._session_lock:
+            session = self._session_key
+            seq = self._next_seq()
         msg = String()
         # session field = issued session_key (not a static token). The platform
         # verifies the key's existence/expiry/team-binding and seq monotonicity.
         msg.data = json.dumps({
-            "header": _build_header(msg_id, seq=seq, session=self._session_key),
+            "header": _build_header(msg_id, seq=seq, session=session),
             "payload": payload,
         }, ensure_ascii=False)
         self._pub_request.publish(msg)
@@ -841,20 +989,32 @@ class MARCClient:
             return None
         return data
 
+    def _node_logger(self):
+        node = self._node
+        if node is None:
+            return None
+        getter = getattr(node, "get_logger", None)
+        if getter is None:
+            return None
+        return getter()
+
     def _log(self, fmt, *args):
-        if self._node is not None:
-            self._node.get_logger().info(fmt % args if args else fmt)
+        logger = self._node_logger()
+        if logger is not None:
+            logger.info(fmt % args if args else fmt)
         else:
             log.info(fmt, *args)
 
     def _log_warn(self, fmt, *args):
-        if self._node is not None:
-            self._node.get_logger().warning(fmt % args if args else fmt)
+        logger = self._node_logger()
+        if logger is not None:
+            logger.warning(fmt % args if args else fmt)
         else:
             log.warning(fmt, *args)
 
     def _log_err(self, fmt, *args):
-        if self._node is not None:
-            self._node.get_logger().error(fmt % args if args else fmt)
+        logger = self._node_logger()
+        if logger is not None:
+            logger.error(fmt % args if args else fmt)
         else:
             log.error(fmt, *args)

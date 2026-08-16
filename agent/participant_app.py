@@ -49,6 +49,12 @@ class Stage1Participant:
             mission.total_rounds,
             mission.voice_command,
         )
+        if not self.client.ensure_fresh_session():
+            log.error(
+                "[Stage1] session refresh failed; "
+                "mission processing cannot safely submit"
+            )
+            return
         pipeline = self._ensure_pipeline()
         try:
             result = pipeline.run_mission(mission, self.client)

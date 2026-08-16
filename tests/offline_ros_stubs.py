@@ -84,6 +84,14 @@ def install_offline_ros_stubs() -> bool:
         return False
 
     if getattr(sys.modules.get("rclpy", None), "_marc_offline_stub", False):
+        if "rclpy.callback_groups" not in sys.modules:
+            cbg_mod = _module("rclpy.callback_groups")
+
+            class _CallbackGroup:
+                pass
+
+            cbg_mod.MutuallyExclusiveCallbackGroup = _CallbackGroup
+            cbg_mod.ReentrantCallbackGroup = _CallbackGroup
         return True
 
     rclpy = _module("rclpy", is_package=True)
@@ -103,6 +111,14 @@ def install_offline_ros_stubs() -> bool:
 
     exec_mod = _module("rclpy.executors")
     exec_mod.MultiThreadedExecutor = _Executor
+
+    cbg_mod = _module("rclpy.callback_groups")
+
+    class _CallbackGroup:
+        pass
+
+    cbg_mod.MutuallyExclusiveCallbackGroup = _CallbackGroup
+    cbg_mod.ReentrantCallbackGroup = _CallbackGroup
 
     param_mod = _module("rclpy.parameter")
     param_mod.Parameter = _Parameter
