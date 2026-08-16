@@ -88,7 +88,7 @@ MugRescueVisionFn = Callable[[RGBFrame], DetectionBatch]
 
 
 def collect_cctv_frames(client: Any) -> List[RGBFrame]:
-    """Convert latest MARCClient CCTV images into ``RGBFrame`` inputs."""
+    """Convert latest MARCClient CCTV images into ``RGBFrame`` inputs (one-shot)."""
     camera_ids = list(client.list_cctv() or [])
     frames: List[RGBFrame] = []
     missing: List[str] = []
@@ -106,6 +106,80 @@ def collect_cctv_frames(client: Any) -> List[RGBFrame]:
             which="cctv",
         )
     return frames
+
+
+def wait_for_cctv_frames(
+    client: Any,
+    timeout_s: float = 3.0,
+    poll_interval_s: float = 0.1,
+    *,
+    monotonic: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> List[RGBFrame]:
+    """Wait briefly for CCTV discovery and first Image callbacks.
+
+    ``marc_sdk`` discovers CCTV topics on a 2.0s timer and only caches frames
+    after the first Image message. Mission handlers can therefore race ahead of
+    the first usable RGB frames. This helper polls with a bounded timeout and
+    does not change SDK discovery itself.
+
+    On timeout, preserves ``collect_cctv_frames`` semantics: return whatever
+    frames are already available, or raise ``ResultBuildError(which="cctv")``
+    when none are ready.
+    """
+    if timeout_s < 0.0:
+        raise ValueError("timeout_s must be non-negative")
+    if poll_interval_s <= 0.0:
+        raise ValueError("poll_interval_s must be positive")
+
+    started = monotonic()
+    logger.info(
+        "CCTV warm-up: waiting up to %.1fs for discovered cameras and first frames",
+        timeout_s,
+    )
+
+    while True:
+        elapsed = monotonic() - started
+        camera_ids = list(client.list_cctv() or [])
+        if camera_ids:
+            frames: List[RGBFrame] = []
+            missing: List[str] = []
+            for camera_id in camera_ids:
+                message = client.get_cctv_image(camera_id)
+                if message is None:
+                    missing.append(camera_id)
+                    continue
+                frames.append(ROSImageAdapter.from_message(message, camera_id))
+            if frames and not missing:
+                waited_ms = (monotonic() - started) * 1000.0
+                logger.info(
+                    "CCTV warm-up ready cameras=%d waited_ms=%.1f",
+                    len(frames),
+                    waited_ms,
+                )
+                return frames
+
+        if elapsed >= timeout_s:
+            break
+        remaining = timeout_s - elapsed
+        sleep(min(poll_interval_s, remaining))
+
+    camera_ids = list(client.list_cctv() or [])
+    available: List[str] = []
+    missing: List[str] = []
+    for camera_id in camera_ids:
+        if client.get_cctv_image(camera_id) is None:
+            missing.append(camera_id)
+        else:
+            available.append(camera_id)
+    logger.warning(
+        "CCTV warm-up timeout after %.1fs available=%s missing=%s",
+        timeout_s,
+        available,
+        missing,
+    )
+    # One-shot collection: partial frames OK; zero frames → same cctv error.
+    return collect_cctv_frames(client)
 
 
 def fetch_precise_frame(client: Any, camera_id: str) -> RGBFrame:
@@ -145,7 +219,9 @@ class Stage1RuntimePipeline:
     ) -> None:
         self._detector = detector
         self._pose_provider = pose_provider
-        self._frame_provider = frame_provider or collect_cctv_frames
+        # Production default waits for SDK CCTV discovery / first Image cache.
+        # Explicit frame_provider injection (tests) bypasses warm-up entirely.
+        self._frame_provider = frame_provider or wait_for_cctv_frames
         self._precise_frame_provider = precise_frame_provider or fetch_precise_frame
         self._intrinsics_provider = intrinsics_provider or fetch_intrinsics
         self._lightweight_vision = lightweight_vision
