@@ -24,8 +24,8 @@ from agent.coordinate_transformer import (
     transform_selected_target,
 )
 from agent.result_builder import ResultBuildError, build_grounding_result
-from agent.schemas import DetectionBatch, normalize_label
-from agent.target_selector.selector import TargetSelector
+from agent.schemas import Detection, DetectionBatch, ParsedCommand, normalize_label
+from agent.target_selector.selector import CameraSelection, TargetSelector
 from agent.vision_detector import (
     MUG_RESCUE_PRESET,
     RGBFrame,
@@ -355,6 +355,97 @@ class Stage1RuntimePipeline:
             detections=tuple(primary.detections) + tuple(secondary.detections),
         )
 
+    @staticmethod
+    def _batch_has_canonical_landmark(
+        batch: DetectionBatch,
+        desired_landmark: str,
+    ) -> bool:
+        return any(
+            normalize_label(det.label) == desired_landmark for det in batch.detections
+        )
+
+    @classmethod
+    def _append_selected_lightweight_landmark(
+        cls,
+        precise_batch: DetectionBatch,
+        camera_selection: CameraSelection,
+        parsed: ParsedCommand,
+    ) -> tuple[DetectionBatch, int]:
+        """Append landmark-only evidence from CameraSelection's LW batch if missing.
+
+        Uses ``camera_selection.detection_batch`` — the exact batch
+        ``select_camera`` scored — not a wholesale Lightweight merge.
+        Returns ``(batch, detections_added)``.
+        """
+        if not parsed.landmark:
+            return precise_batch, 0
+        desired = normalize_label(parsed.landmark)
+        if not desired:
+            return precise_batch, 0
+        if cls._batch_has_canonical_landmark(precise_batch, desired):
+            return precise_batch, 0
+
+        lw_batch = camera_selection.detection_batch
+        if lw_batch.camera_id != camera_selection.camera_id:
+            raise ResultBuildError(
+                "CameraSelection detection_batch camera_id mismatch: "
+                f"batch={lw_batch.camera_id!r} selection={camera_selection.camera_id!r}",
+                which="camera_id",
+            )
+        if lw_batch.camera_id != precise_batch.camera_id:
+            raise ResultBuildError(
+                "lightweight landmark fallback camera_id mismatch: "
+                f"lightweight={lw_batch.camera_id!r} precise={precise_batch.camera_id!r}",
+                which="camera_id",
+            )
+
+        if (
+            precise_batch.image_width is not None
+            and lw_batch.image_width is not None
+            and precise_batch.image_width != lw_batch.image_width
+        ) or (
+            precise_batch.image_height is not None
+            and lw_batch.image_height is not None
+            and precise_batch.image_height != lw_batch.image_height
+        ):
+            raise ResultBuildError(
+                "lightweight landmark fallback image size mismatch: "
+                f"precise=({precise_batch.image_width}x{precise_batch.image_height}) "
+                f"lightweight=({lw_batch.image_width}x{lw_batch.image_height})",
+                which="frame",
+            )
+
+        landmark_dets: List[Detection] = []
+        for det in lw_batch.detections:
+            if normalize_label(det.label) != desired:
+                continue
+            if det.camera_id != precise_batch.camera_id:
+                raise ResultBuildError(
+                    "lightweight landmark detection camera_id mismatch: "
+                    f"detection={det.camera_id!r} precise={precise_batch.camera_id!r}",
+                    which="camera_id",
+                )
+            landmark_dets.append(det)
+
+        if not landmark_dets:
+            return precise_batch, 0
+
+        landmark_only = DetectionBatch(
+            camera_id=precise_batch.camera_id,
+            image_width=lw_batch.image_width,
+            image_height=lw_batch.image_height,
+            detections=tuple(landmark_dets),
+        )
+        combined = cls._combine_same_camera_batches(precise_batch, landmark_only)
+        logger.info(
+            "landmark fallback source=lightweight camera_id=%s landmark=%s "
+            "detections_added=%d",
+            precise_batch.camera_id,
+            desired,
+            len(landmark_dets),
+        )
+        return combined, len(landmark_dets)
+
     @classmethod
     def _merge_batches_by_camera(
         cls,
@@ -656,10 +747,27 @@ class Stage1RuntimePipeline:
                 precise_batch, rescue_batch
             )
             trace.precise_detection_count = len(precise_batch.detections)
+
+        # Preserve CameraSelection LW landmark when Precise(+rescue) lost it.
+        # Uses camera_selection.detection_batch (exact select_camera evidence).
+        precise_batch, landmark_added = self._append_selected_lightweight_landmark(
+            precise_batch,
+            camera_selection,
+            parsed,
+        )
+        if landmark_added:
+            trace.precise_detection_count = len(precise_batch.detections)
+
+        # Final select_target after optional rescue merge and/or landmark fallback.
+        if selected is None or landmark_added:
             t = time.perf_counter()
             selected = TargetSelector.select_target(parsed, precise_batch)
             timings.select_target_ms += (time.perf_counter() - t) * 1000.0
-            if selected is not None:
+            if (
+                selected is not None
+                and trace.mug_rescue_calls > 0
+                and not trace.used_mug_rescue
+            ):
                 trace.used_mug_rescue = True
                 logger.info(
                     "mug rescue: select_target recovered label=%s",
