@@ -296,10 +296,12 @@ class Stage1RuntimePipeline:
                 which="camera_id",
             )
         trace.precise_detection_count = len(precise_batch.detections)
+        precise_labels = [det.label for det in precise_batch.detections]
         logger.info(
-            "precise camera_id=%s detections=%d",
+            "precise camera_id=%s detections=%d labels=%s",
             precise_batch.camera_id,
             len(precise_batch.detections),
+            precise_labels
         )
 
         t = time.perf_counter()
