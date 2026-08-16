@@ -92,8 +92,8 @@ class _Clock:
 
 
 class _Executor:
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        pass
+    def __init__(self, num_threads: Any = None, *args: Any, **kwargs: Any) -> None:
+        self.num_threads = num_threads
 
     def add_node(self, *args: Any, **kwargs: Any) -> None:
         pass

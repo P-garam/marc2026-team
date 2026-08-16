@@ -94,6 +94,9 @@ class MARCClient:
     Threading model:
         - ``run()`` spins the node with a MultiThreadedExecutor (blocks the main thread).
         - Callback handlers (on_mission, etc.) are invoked on the executor thread.
+        - Stage 1 ``on_mission`` runs in a dedicated mutually-exclusive callback group
+          so CCTV discovery / Image cache and default-group sensors (TF, pose) can
+          progress during the long sync pipeline. Session ACK uses another group.
         - The ``on_stage2_run`` handler is invoked once on a **separate daemon
           thread** when STAGE2_RUN is entered. This way, the
           ``while client.is_running:`` blocking loop inside the handler does not
@@ -145,6 +148,8 @@ class MARCClient:
         self._auth_ready = threading.Event()
         self._auth_ready.set()
         self._handshake_cb_group = None
+        self._mission_cb_group = None
+        self._cctv_cb_group = None
         self._seq = 0
         self._seq_lock = threading.Lock()
         self._stage2_thread = None
@@ -286,13 +291,24 @@ class MARCClient:
         self._client_nonce = secrets.token_hex(16)
 
         self._node = _ParticipantNode(self, self._node_name)
-        # Default node callback group is mutually exclusive. Response must be in
-        # a separate group so a blocking mission handler can still receive ACK.
+        # Default node callback group is mutually exclusive. Long-running Stage 1
+        # handlers must not share that group with sensors, or discovery / Image /
+        # TF callbacks starve for the whole warm-up + vision window.
+        # - mission announce: dedicated group (sync _dispatch still holds only this)
+        # - session response: dedicated group (ACK during Stage 1)
+        # - CCTV timer + dynamic Image/CameraInfo/ground_height: dedicated group
+        self._mission_cb_group = MutuallyExclusiveCallbackGroup()
         self._handshake_cb_group = MutuallyExclusiveCallbackGroup()
+        self._cctv_cb_group = MutuallyExclusiveCallbackGroup()
         self._setup_publishers()
         self._setup_subscribers()
 
-        self._executor = MultiThreadedExecutor()
+        # Humble MultiThreadedExecutor defaults to cpu_count() (or 1). Pin to 4 so
+        # mission + CCTV + handshake + default (TF/pose) can run concurrently
+        # without spawning dozens of workers on large hosts/containers.
+        self._executor = MultiThreadedExecutor(
+            num_threads=self._executor_num_threads(),
+        )
         self._executor.add_node(self._node)
         self._spin_thread = threading.Thread(
             target=self._executor.spin, daemon=True,
@@ -305,6 +321,15 @@ class MARCClient:
             return True
         self._log_warn("[REGISTER] no SESSION_ACK within %.0fs - check token/runtime", timeout)
         return False
+
+    @staticmethod
+    def _executor_num_threads() -> int:
+        """Fixed worker count for MultiThreadedExecutor.
+
+        Matches the four mutually exclusive callback domains used at runtime:
+        mission, CCTV, handshake, and the node default group (TF/pose/etc.).
+        """
+        return 4
 
     def _run_handshake(self, timeout: float, register_period: float) -> bool:
         """Publish HELLO until SESSION_ACK or timeout. Does not create ROS objects."""
@@ -431,7 +456,10 @@ class MARCClient:
     def _setup_subscribers(self):
         t = self.topics
         n = self._node
-        n.create_subscription(String, t.ops_announce, self._on_announce, P.QOS_RELIABLE)
+        n.create_subscription(
+            String, t.ops_announce, self._on_announce, P.QOS_RELIABLE,
+            callback_group=self._mission_cb_group,
+        )
         n.create_subscription(
             String, t.ops_team_response, self._on_response, P.QOS_TRANSIENT,
             callback_group=self._handshake_cb_group,
@@ -441,9 +469,12 @@ class MARCClient:
         # sets use_sim_time=True for nav/manipulation pacing, but Isaac can make
         # 2 sim-seconds span many wall-seconds. A ROS-time timer then delays
         # first Image subscriptions past Stage 1 mission start.
+        # CCTV callbacks use a dedicated group so Stage 1's sync mission handler
+        # (mission MECG) cannot block discovery or first Image cache updates.
         n.create_timer(
             2.0,
             self._discover_cctv,
+            callback_group=self._cctv_cb_group,
             clock=Clock(clock_type=ClockType.STEADY_TIME),
         )
         # world_pose / occupancy (Stage 2 nav assistance)
@@ -607,15 +638,24 @@ class MARCClient:
                 cid = remainder[:-len("/image")]
                 if cid and cid not in self._cctv_subs:
                     self._cctv_subs.add(cid)
+                    # Same group as the discovery timer: Image cache must progress
+                    # while Stage 1 holds the mission callback group.
                     self._node.create_subscription(
                         Image, name,
-                        lambda m, c=cid: self._cache_cctv_image(c, m), P.QOS_IMAGE)
+                        lambda m, c=cid: self._cache_cctv_image(c, m), P.QOS_IMAGE,
+                        callback_group=self._cctv_cb_group,
+                    )
                     self._node.create_subscription(
                         CameraInfo, self.topics.env_cctv_info(cid),
-                        lambda m, c=cid: self._cache_cctv_info(c, m), P.QOS_IMAGE)
+                        lambda m, c=cid: self._cache_cctv_info(c, m), P.QOS_IMAGE,
+                        callback_group=self._cctv_cb_group,
+                    )
                     self._node.create_subscription(
                         Float32, self.topics.env_cctv_ground_height(cid),
-                        lambda m, c=cid: self._cache_cctv_ground_height(c, m), P.QOS_TRANSIENT)
+                        lambda m, c=cid: self._cache_cctv_ground_height(c, m),
+                        P.QOS_TRANSIENT,
+                        callback_group=self._cctv_cb_group,
+                    )
                     self._log("[SUB] CCTV %s", cid)
 
     def _cache_cctv_image(self, cid, msg):

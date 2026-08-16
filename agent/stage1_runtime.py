@@ -110,7 +110,7 @@ def collect_cctv_frames(client: Any) -> List[RGBFrame]:
 
 def wait_for_cctv_frames(
     client: Any,
-    timeout_s: float = 3.0,
+    timeout_s: float = 5.0,
     poll_interval_s: float = 0.1,
     *,
     monotonic: Callable[[], float] = time.monotonic,
@@ -118,10 +118,11 @@ def wait_for_cctv_frames(
 ) -> List[RGBFrame]:
     """Wait briefly for CCTV discovery and first Image callbacks.
 
-    ``marc_sdk`` discovers CCTV topics on a 2.0s timer and only caches frames
-    after the first Image message. Mission handlers can therefore race ahead of
-    the first usable RGB frames. This helper polls with a bounded timeout and
-    does not change SDK discovery itself.
+    ``marc_sdk`` discovers CCTV topics on a 2.0s steady-clock timer and only
+    caches frames after the first Image message. Mission handlers can therefore
+    race ahead of the first usable RGB frames. Default timeout (5s) covers one
+    discovery period (~2 wall-sec) plus DDS subscribe + first Isaac render;
+    returns as soon as all discovered cameras have frames (does not always wait).
 
     On timeout, preserves ``collect_cctv_frames`` semantics: return whatever
     frames are already available, or raise ``ResultBuildError(which="cctv")``

@@ -1,4 +1,4 @@
-"""CCTV discovery timer must use steady/wall clock, not ROS sim time."""
+"""CCTV discovery must stay responsive during Stage 1 mission callbacks."""
 
 from __future__ import annotations
 
@@ -13,7 +13,9 @@ if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
 import offline_ros_stubs  # noqa: E402,F401
 
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.clock import Clock, ClockType
+from std_msgs.msg import String
 
 from marc_sdk.client import MARCClient
 
@@ -23,10 +25,21 @@ class _RecordingNode:
 
     def __init__(self) -> None:
         self.timers: list[dict[str, Any]] = []
-        self.subscriptions: list[Any] = []
+        self.subscriptions: list[dict[str, Any]] = []
+        self._topics: list[tuple[str, list[str]]] = []
 
     def create_subscription(self, *args: Any, **kwargs: Any) -> Any:
-        self.subscriptions.append((args, kwargs))
+        msg_type = args[0] if args else None
+        topic = args[1] if len(args) > 1 else None
+        self.subscriptions.append(
+            {
+                "msg_type": msg_type,
+                "topic": topic,
+                "args": args,
+                "kwargs": kwargs,
+                "callback_group": kwargs.get("callback_group"),
+            }
+        )
         return None
 
     def create_timer(
@@ -60,42 +73,119 @@ class _RecordingNode:
         return _Logger()
 
     def get_topic_names_and_types(self) -> list:
-        return []
+        return list(self._topics)
+
+
+def _wired_client() -> tuple[MARCClient, _RecordingNode]:
+    client = MARCClient(team_id="sovis", token="test-token-not-real")
+    node = _RecordingNode()
+    client._node = node
+    client._mission_cb_group = MutuallyExclusiveCallbackGroup()
+    client._handshake_cb_group = MutuallyExclusiveCallbackGroup()
+    client._cctv_cb_group = MutuallyExclusiveCallbackGroup()
+    return client, node
 
 
 class TestCctvDiscoverySteadyClock(unittest.TestCase):
     def test_discover_cctv_timer_uses_steady_clock(self) -> None:
-        client = MARCClient(team_id="sovis", token="test-token-not-real")
-        node = _RecordingNode()
-        client._node = node
-        client._handshake_cb_group = object()
-
+        client, node = _wired_client()
         client._setup_subscribers()
 
-        cctv_timers = [
-            t for t in node.timers if t["callback"] == client._discover_cctv
-        ]
-        self.assertEqual(len(cctv_timers), 1)
-        timer = cctv_timers[0]
+        timer = next(t for t in node.timers if t["callback"] == client._discover_cctv)
         self.assertEqual(timer["period"], 2.0)
-        self.assertIsNotNone(timer["clock"])
         self.assertIsInstance(timer["clock"], Clock)
         self.assertEqual(timer["clock"].clock_type, ClockType.STEADY_TIME)
 
     def test_discover_cctv_timer_not_ros_time_even_if_sim_param_true(self) -> None:
         """use_sim_time on the participant node must not drive discovery pacing."""
-        client = MARCClient(team_id="sovis", token="test-token-not-real")
-        node = _RecordingNode()
-        # Simulate a node that would otherwise use ROS/sim clock by default.
+        client, node = _wired_client()
         node.use_sim_time = True  # type: ignore[attr-defined]
-        client._node = node
-        client._handshake_cb_group = object()
-
         client._setup_subscribers()
 
         timer = next(t for t in node.timers if t["callback"] == client._discover_cctv)
         self.assertNotEqual(timer["clock"].clock_type, ClockType.ROS_TIME)
         self.assertEqual(timer["clock"].clock_type, ClockType.STEADY_TIME)
+
+
+class TestCctvCallbackGroupIsolation(unittest.TestCase):
+    def test_discovery_timer_uses_cctv_callback_group(self) -> None:
+        client, node = _wired_client()
+        client._setup_subscribers()
+
+        timer = next(t for t in node.timers if t["callback"] == client._discover_cctv)
+        self.assertIs(timer["callback_group"], client._cctv_cb_group)
+        self.assertIsNot(timer["callback_group"], client._mission_cb_group)
+        self.assertIsNot(timer["callback_group"], client._handshake_cb_group)
+
+    def test_announce_uses_mission_callback_group_not_default(self) -> None:
+        """Mission sync _dispatch must not hold the default sensor group."""
+        client, node = _wired_client()
+        client._setup_subscribers()
+
+        announce = next(
+            s
+            for s in node.subscriptions
+            if s["msg_type"] is String and s["topic"] == client.topics.ops_announce
+        )
+        self.assertIs(announce["callback_group"], client._mission_cb_group)
+        self.assertIsNot(announce["callback_group"], client._cctv_cb_group)
+        self.assertIsNot(announce["callback_group"], client._handshake_cb_group)
+
+    def test_dynamic_cctv_subscriptions_use_cctv_callback_group(self) -> None:
+        """Half-fix trap: timer alone is not enough; Image must leave mission group."""
+        client, node = _wired_client()
+        prefix = client.topics.env_cctv_prefix
+        node._topics = [
+            (f"{prefix}rig_1_a/image", ["sensor_msgs/msg/Image"]),
+            (f"{prefix}rig_2_b/image", ["sensor_msgs/msg/Image"]),
+        ]
+
+        client._discover_cctv()
+
+        image_subs = [
+            s for s in node.subscriptions if str(s["topic"]).endswith("/image")
+        ]
+        info_subs = [
+            s for s in node.subscriptions if str(s["topic"]).endswith("/info")
+        ]
+        height_subs = [
+            s
+            for s in node.subscriptions
+            if str(s["topic"]).endswith("/ground_height")
+        ]
+        self.assertEqual(len(image_subs), 2)
+        self.assertEqual(len(info_subs), 2)
+        self.assertEqual(len(height_subs), 2)
+        for sub in image_subs + info_subs + height_subs:
+            self.assertIs(
+                sub["callback_group"],
+                client._cctv_cb_group,
+                msg=f"topic={sub['topic']}",
+            )
+        self.assertEqual(
+            {s["topic"] for s in image_subs},
+            {
+                client.topics.env_cctv_image("rig_1_a"),
+                client.topics.env_cctv_image("rig_2_b"),
+            },
+        )
+
+    def test_mission_handshake_cctv_groups_are_pairwise_distinct(self) -> None:
+        """Structural guarantee: Stage 1 can run alongside session ACK and CCTV."""
+        client, _node = _wired_client()
+        groups = (
+            client._mission_cb_group,
+            client._handshake_cb_group,
+            client._cctv_cb_group,
+        )
+        self.assertEqual(len(set(id(g) for g in groups)), 3)
+        for group in groups:
+            self.assertIsInstance(group, MutuallyExclusiveCallbackGroup)
+
+
+class TestExecutorConcurrencyFloor(unittest.TestCase):
+    def test_executor_num_threads_is_exactly_four(self) -> None:
+        self.assertEqual(MARCClient._executor_num_threads(), 4)
 
 
 if __name__ == "__main__":
