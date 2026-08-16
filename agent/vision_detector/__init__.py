@@ -11,6 +11,7 @@ from .detector import (
     YOLOEVisionDetector,
 )
 from .image_adapter import RGBFrame, ROSImageAdapter
+from .tiling import TiledInferenceConfig
 from .evaluation import (
     CameraLatencySummary,
     DetectionEvaluationReport,
@@ -43,6 +44,7 @@ __all__ = [
     "LatencyReport",
     "RGBFrame",
     "ROSImageAdapter",
+    "TiledInferenceConfig",
     "VisionDetection",
     "VisionDetectionBatch",
     "YOLOEVisionDetector",

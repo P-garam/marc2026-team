@@ -1,0 +1,277 @@
+{
+  "schema_version": "stage1-target-stability-profiles-v1",
+  "targets": {
+    "tumbler": [
+      {
+        "name": "lightweight-current",
+        "phase": "baseline",
+        "prompt": "tumbler",
+        "image_size": 416,
+        "confidence": 0.1
+      },
+      {
+        "name": "larger-640",
+        "phase": "image-size",
+        "prompt": "tumbler",
+        "image_size": 640,
+        "confidence": 0.1
+      },
+      {
+        "name": "larger-1280",
+        "phase": "image-size",
+        "prompt": "tumbler",
+        "image_size": 1280,
+        "confidence": 0.1
+      },
+      {
+        "name": "lower-confidence",
+        "phase": "confidence",
+        "prompt": "tumbler",
+        "image_size": 1280,
+        "confidence": 0.05
+      },
+      {
+        "name": "prompt-travel-mug",
+        "phase": "prompt",
+        "prompt": "travel mug",
+        "image_size": 1280,
+        "confidence": 0.05
+      },
+      {
+        "name": "prompt-cup",
+        "phase": "prompt",
+        "prompt": "cup",
+        "image_size": 1280,
+        "confidence": 0.05,
+        "note": "Broad prompt; verify false positives before considering an alias."
+      },
+      {
+        "name": "prompt-bottle",
+        "phase": "prompt",
+        "prompt": "bottle",
+        "image_size": 1280,
+        "confidence": 0.05,
+        "note": "Diagnostic only; never treat bottle as a tumbler alias without review."
+      },
+      {
+        "name": "previous-high-resolution",
+        "phase": "diagnostic",
+        "prompt": "tumbler",
+        "image_size": 1920,
+        "confidence": 0.005,
+        "note": "Retains the previous unresolved single-frame condition."
+      },
+      {
+        "name": "tiled-tumbler-640",
+        "phase": "small-object",
+        "strategy": "tiled",
+        "prompt": "tumbler",
+        "image_size": 640,
+        "confidence": 0.05,
+        "tile_size": 320,
+        "tile_overlap": 80,
+        "note": "Diagnostic overlapping tiles; map detections back to the original frame."
+      },
+      {
+        "name": "tiled-tumbler-960",
+        "phase": "small-object",
+        "strategy": "tiled",
+        "prompt": "tumbler",
+        "image_size": 960,
+        "confidence": 0.01,
+        "tile_size": 320,
+        "tile_overlap": 80,
+        "note": "Higher magnification diagnostic for the approximately 20x12 pixel target."
+      },
+      {
+        "name": "tiled-travel-mug-960",
+        "phase": "small-object",
+        "strategy": "tiled",
+        "prompt": "travel mug",
+        "image_size": 960,
+        "confidence": 0.01,
+        "tile_size": 320,
+        "tile_overlap": 80,
+        "note": "Prompt-variant tiled diagnostic; false positives remain a blocking check."
+      },
+      {
+        "name": "color-black-tumbler-1280",
+        "phase": "visual-prompt",
+        "prompt": "black tumbler",
+        "image_size": 1280,
+        "confidence": 0.01,
+        "note": "Color-specific full-frame prompt based on the actual R02 appearance."
+      },
+      {
+        "name": "color-small-black-tumbler-1600",
+        "phase": "visual-prompt",
+        "prompt": "small black tumbler",
+        "image_size": 1600,
+        "confidence": 0.005,
+        "note": "Size and color prompt; verify all negative CCTV frames."
+      },
+      {
+        "name": "tiled-black-tumbler-960",
+        "phase": "visual-prompt",
+        "strategy": "tiled",
+        "prompt": "black tumbler",
+        "image_size": 960,
+        "confidence": 0.01,
+        "tile_size": 320,
+        "tile_overlap": 80,
+        "note": "Color-specific tiled diagnostic."
+      },
+      {
+        "name": "tiled-small-black-cup-960",
+        "phase": "visual-prompt",
+        "strategy": "tiled",
+        "prompt": "small black cup",
+        "image_size": 960,
+        "confidence": 0.01,
+        "tile_size": 320,
+        "tile_overlap": 80,
+        "note": "Broad shape prompt; never promote to alias without a clean negative-CCTV check."
+      },
+      {
+        "name": "selected-camera-black-thermos-960",
+        "phase": "selected-camera-diagnostic",
+        "strategy": "tiled",
+        "prompt": "black thermos",
+        "image_size": 960,
+        "confidence": 0.005,
+        "tile_size": 320,
+        "tile_overlap": 80,
+        "note": "Detected the rt01 target only as a selected-camera diagnostic; false positives block promotion to the default preset."
+      }
+    ],
+    "mug": [
+      {
+        "name": "lightweight-current",
+        "phase": "baseline",
+        "prompt": "mug",
+        "image_size": 416,
+        "confidence": 0.1
+      },
+      {
+        "name": "larger-640",
+        "phase": "image-size",
+        "prompt": "mug",
+        "image_size": 640,
+        "confidence": 0.1
+      },
+      {
+        "name": "larger-1280",
+        "phase": "image-size",
+        "prompt": "mug",
+        "image_size": 1280,
+        "confidence": 0.1
+      },
+      {
+        "name": "known-red-mug",
+        "phase": "prompt",
+        "prompt": "red mug",
+        "image_size": 1280,
+        "confidence": 0.1,
+        "note": "Previously detected on one rig_1_a frame."
+      },
+      {
+        "name": "red-mug-1280-fp-filtered",
+        "phase": "validated-candidate",
+        "prompt": "red mug",
+        "image_size": 1280,
+        "confidence": 0.25,
+        "note": "Detected the reviewed positive frame with no false positives in four reviewed negative CCTV frames; keep as a target-specific candidate."
+      },
+      {
+        "name": "prompt-coffee-mug",
+        "phase": "prompt",
+        "prompt": "coffee mug",
+        "image_size": 1280,
+        "confidence": 0.05
+      }
+    ],
+    "sunblock": [
+      {
+        "name": "lightweight-current",
+        "phase": "baseline",
+        "prompt": "sunblock",
+        "image_size": 416,
+        "confidence": 0.1
+      },
+      {
+        "name": "larger-640",
+        "phase": "image-size",
+        "prompt": "sunblock",
+        "image_size": 640,
+        "confidence": 0.1
+      },
+      {
+        "name": "larger-1280",
+        "phase": "image-size",
+        "prompt": "sunblock",
+        "image_size": 1280,
+        "confidence": 0.1
+      },
+      {
+        "name": "prompt-sunscreen-bottle",
+        "phase": "prompt",
+        "prompt": "sunscreen bottle",
+        "image_size": 1280,
+        "confidence": 0.05
+      },
+      {
+        "name": "known-small-white-bottle",
+        "phase": "prompt",
+        "prompt": "small white bottle",
+        "image_size": 1600,
+        "confidence": 0.05,
+        "note": "Previously detected on one rig_1_a frame; verify cross-camera false positives."
+      }
+    ],
+    "pencilcase": [
+      {
+        "name": "lightweight-current",
+        "phase": "baseline",
+        "prompt": "pencilcase",
+        "image_size": 416,
+        "confidence": 0.1
+      },
+      {
+        "name": "larger-640",
+        "phase": "image-size",
+        "prompt": "pencilcase",
+        "image_size": 640,
+        "confidence": 0.1
+      },
+      {
+        "name": "larger-1280",
+        "phase": "image-size",
+        "prompt": "pencilcase",
+        "image_size": 1280,
+        "confidence": 0.1
+      },
+      {
+        "name": "prompt-pencil-case",
+        "phase": "prompt",
+        "prompt": "pencil case",
+        "image_size": 1280,
+        "confidence": 0.05
+      },
+      {
+        "name": "prompt-pencil-pouch",
+        "phase": "prompt",
+        "prompt": "pencil pouch",
+        "image_size": 1280,
+        "confidence": 0.05
+      },
+      {
+        "name": "small-red-white-pouch-1600",
+        "phase": "visual-prompt",
+        "prompt": "small red and white pouch",
+        "image_size": 1600,
+        "confidence": 0.1,
+        "note": "Detected the lf07 target but also produced false positives in two of five reviewed negative CCTV frames; diagnostic candidate only."
+      }
+    ]
+  }
+}
