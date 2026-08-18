@@ -8,7 +8,7 @@ and computes ground-contact representative pixels for high-precision 3D back-pro
 from dataclasses import dataclass
 from typing import List, Optional, Tuple, Sequence
 
-from agent.schemas import Detection, DetectionBatch, ParsedCommand, SelectedTarget
+from agent.schemas import Detection, DetectionBatch, ParsedCommand, SelectedTarget, normalize_label
 
 
 @dataclass
@@ -64,13 +64,13 @@ class TargetSelector:
         score = target_cand.confidence * 100.0
         reasons = [f"Base conf({round(target_cand.confidence, 2)})"]
 
-        target_type = parsed_command.target.lower()
-        desired_landmark = parsed_command.landmark
+        target_type = normalize_label(parsed_command.target)
+        desired_landmark = normalize_label(parsed_command.landmark) if parsed_command.landmark else None
         desired_situation = (parsed_command.situation or "normal").lower()
         attributes = parsed_command.attributes or {}
 
         # 1. Label match (Primary weight)
-        cand_label = target_cand.label.lower()
+        cand_label = normalize_label(target_cand.label)
         if cand_label == target_type:
             score += 50.0
             reasons.append("Label match(+50)")
@@ -103,15 +103,15 @@ class TargetSelector:
                         reasons.append(f"Relation mismatch '{parsed_command.relation}'(-20)")
                         
                 # Add vision's near_landmark hint if available to disambiguate multiple targets
-                cand_landmark = (target_cand.near_landmark or "").lower()
-                if cand_landmark == desired_landmark.lower():
+                cand_landmark = normalize_label(target_cand.near_landmark)
+                if cand_landmark == desired_landmark:
                     score += 15.0
                     reasons.append("Vision near_landmark match(+15)")
                     
             else:
                 # Fallback to Vision's near_landmark if no explicit landmark_cand is paired
-                cand_landmark = (target_cand.near_landmark or "").lower()
-                if desired_landmark.lower() == cand_landmark:
+                cand_landmark = normalize_label(target_cand.near_landmark)
+                if desired_landmark == cand_landmark:
                     score += 45.0
                     reasons.append(f"Proximity to '{desired_landmark}' (Vision)(+45)")
                 else:
@@ -136,14 +136,17 @@ class TargetSelector:
         if not detection_batch.detections:
             return None
 
-        desired_landmark = parsed_command.landmark
+        desired_landmark = normalize_label(parsed_command.landmark) if parsed_command.landmark else None
+        target_type = normalize_label(parsed_command.target)
         
         target_cands = []
         landmark_cands = []
         
         for det in detection_batch.detections:
-            target_cands.append(det)
-            if desired_landmark and det.label.lower() == desired_landmark.lower():
+            cand_label = normalize_label(det.label)
+            if cand_label == target_type:
+                target_cands.append(det)
+            if desired_landmark and cand_label == desired_landmark:
                 landmark_cands.append(det)
                 
         # If no explicit landmark candidates found, add a None so we still evaluate targets
@@ -196,9 +199,17 @@ class TargetSelector:
             if not batch.detections:
                 continue
                 
-            desired_landmark = parsed_command.landmark
-            target_cands = batch.detections
-            landmark_cands = [det for det in batch.detections if desired_landmark and det.label.lower() == desired_landmark.lower()]
+            desired_landmark = normalize_label(parsed_command.landmark) if parsed_command.landmark else None
+            target_type = normalize_label(parsed_command.target)
+            
+            target_cands = []
+            landmark_cands = []
+            for det in batch.detections:
+                cand_label = normalize_label(det.label)
+                if cand_label == target_type:
+                    target_cands.append(det)
+                if desired_landmark and cand_label == desired_landmark:
+                    landmark_cands.append(det)
             
             if not landmark_cands:
                 landmark_cands = [None]

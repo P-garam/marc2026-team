@@ -143,6 +143,35 @@ python -c "import clip, cv2, numpy, torch, ultralytics; print(torch.cuda.is_avai
 저장 이미지 smoke test를 한 번 실행해 자동 다운로드 메시지가 나타나지 않는지
 확인합니다. `offline_wheels/`는 대용량 바이너리이므로 Git에 commit하지 않습니다.
 
+## Dataset Generator 실행 전 업데이트
+
+주최 측 패치로 `mug`, `cracker_box`, `umbrella`, `pencilcase`, `sunblock` 5개 객체의
+GT 라벨 및 랜덤 회전 문제가 수정되었습니다. GPU 서버에서 Dataset Generator를
+실행하기 전에 `marc-starter-kit` 저장소를 최신 버전으로 업데이트합니다.
+
+```bash
+cd marc-starter-kit
+git status
+git pull
+```
+
+- 아직 데이터를 생성하지 않았다면 별도의 재수집 작업은 필요하지 않습니다.
+- 패치 전 버전으로 생성한 데이터가 있다면 위 5개 객체만 다시 수집합니다.
+- 현재 팀은 데이터 생성 전이므로, 서버에서 최초 실행하기 전에 최신 버전으로
+  업데이트하면 됩니다.
+
+## 2026.R02 scorer 업데이트
+
+주최 측의 2026.R02 업데이트에서 Stage 1의 동일한 이름을 가진 landmark가 여러
+CCTV에 존재할 때 잘못된 카메라 좌표를 정답으로 선택하던 scorer 오류가
+수정되었습니다.
+
+- 이 변경으로 재학습하거나 Vision 코드를 수정할 필요는 없습니다.
+- 서버 사용 전에 실행 환경을 2026.R02로 업데이트합니다.
+- 업데이트 후 기존 Stage 1 제출물로 practice score를 다시 확인합니다.
+- R02 적용 전후 점수가 달라질 수 있으므로, 재확인한 서버 버전과 practice score를
+  실험 기록에 함께 남깁니다.
+
 ## Dataset Generator 수신 후 smoke test
 
 1. 할당된 GPU와 기존 offline 모델 파일을 확인합니다.
