@@ -135,13 +135,6 @@ class TransformFailure(Enum):
     """랜드마크 연직선과의 교차 높이가 지면~카메라 범위 밖임.
     """
 
-    NO_LANDMARK = "no_landmark"
-    """`SelectedTarget.landmark_detection`이 None이라 anchor를 계산할 수 없음.
-
-    deprecated : CT는 이 값을 더 이상 반환하지 않음.
-    아래 `LANDMARK_NOT_REQUIRED` / `LANDMARK_NOT_DETECTED`로 대체됨.
-    """
-
     LANDMARK_NOT_REQUIRED = "landmark_not_required"
     """명령 자체에 랜드마크가 없어 anchor를 계산할 필요가 없음.
     """
