@@ -325,6 +325,11 @@ def _decide_support(
 
     둘이 어긋나면 지면으로 되돌림.
     """
+    # 1차.
+    relation = (selected.relation or "").strip().lower()
+    if relation and relation not in ELEVATED_RELATIONS:
+        return _Support()
+
     landmark = selected.landmark_detection
     if landmark is None:
         return _Support()
@@ -334,6 +339,7 @@ def _decide_support(
         return _Support()
     column_xy, far_distance = footprint
 
+    # 2차.
     looks_elevated = _looks_elevated(
         selected.representative_pixel,
         landmark,
@@ -342,13 +348,8 @@ def _decide_support(
         extrinsic,
         ground_height,
     )
-    relation = (selected.relation or "").strip().lower()
-    claimed = relation in ELEVATED_RELATIONS if relation else looks_elevated
-
-    if not claimed:
-        return _Support()
     if not looks_elevated:
-        return _Support(reverted=True)
+        return _Support(reverted=bool(relation))
     return _Support(column_xy=column_xy)
 
 
