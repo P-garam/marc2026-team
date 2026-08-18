@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import math
+from dataclasses import dataclass
 from typing import Optional, Tuple
 
 from agent.coordinate_transformer.camera_pose_provider import CameraPoseProvider
@@ -18,6 +20,13 @@ from agent.coordinate_transformer.types import (
     WorldPoint,
 )
 from agent.schemas import BBox, Detection, DetectionBatch, Pixel, SelectedTarget
+
+Vec2 = Tuple[float, float]
+"""world 좌표의 수평 성분 (x, y). 단위 meter."""
+
+ELEVATED_RELATIONS = frozenset({"on", "above"})
+"""on / above 관계.
+"""
 
 
 def bottom_center_of(bbox: BBox) -> Pixel:
@@ -85,13 +94,45 @@ def intersect_ray_with_plane(
     )
 
 
+def intersect_ray_with_vertical_line(
+    origin: Vec3,
+    direction: Vec3,
+    column_xy: Vec2,
+    ground_height: float,
+) -> TransformResult:
+    """ray 위에서 column_xy를 지나는 연직선과 수평거리가 최소인 점.
+    """
+    dx, dy, dz = direction
+    denominator = dx * dx + dy * dy
+    if denominator == 0.0:
+        # ray가 똑바로 아래를 향해 수평 성분이 없음. 연직선과 최근접점이 하나로 안 정해짐.
+        return TransformResult.failed(TransformFailure.RAY_VERTICAL)
+
+    t = ((column_xy[0] - origin[0]) * dx + (column_xy[1] - origin[1]) * dy) / denominator
+    if t <= 0.0:
+        return TransformResult.failed(TransformFailure.INTERSECTION_BEHIND_CAMERA)
+
+    z = origin[2] + t * dz
+    # 물체는 지면보다 위 카메라보다 아래여야 함. 벗어나면 랜드마크 오매칭으로 판정.
+    if not ground_height <= z <= origin[2]:
+        return TransformResult.failed(TransformFailure.SUPPORT_HEIGHT_IMPLAUSIBLE)
+
+    return TransformResult.success(
+        WorldPoint(x=origin[0] + t * dx, y=origin[1] + t * dy, z=z)
+    )
+
+
 def pixel_to_world(
     pixel: Pixel,
     intrinsics: Optional[CameraIntrinsics],
     extrinsic: Optional[CameraExtrinsic],
     ground_height: float,
+    support_column: Optional[Vec2] = None,
 ) -> TransformResult:
-    """픽셀 하나를 `z = ground_height` 평면 위의 world 좌표로 역투영.
+    """픽셀 하나를 world 좌표로 역투영.
+
+    support_column이 None이면 z = ground_height 평면
+    값이 있으면 그 수평 위치를 지나는 연직선.
     """
     if intrinsics is None:
         return TransformResult.failed(TransformFailure.NO_INTRINSICS)
@@ -103,7 +144,9 @@ def pixel_to_world(
         return TransformResult.failed(TransformFailure.NO_EXTRINSIC)
 
     origin, direction = pixel_to_ray(pixel, intrinsics, extrinsic)
-    return intersect_ray_with_plane(origin, direction, ground_height)
+    if support_column is None:
+        return intersect_ray_with_plane(origin, direction, ground_height)
+    return intersect_ray_with_vertical_line(origin, direction, support_column, ground_height)
 
 
 def world_to_pixel(
@@ -201,21 +244,132 @@ def _image_bottom_center(
     return (width / 2.0, float(height))
 
 
+def _landmark_footprint(
+    landmark: Detection,
+    intrinsics: CameraIntrinsics,
+    extrinsic: CameraExtrinsic,
+    ground_height: float,
+) -> Optional[Tuple[Vec2, float]]:
+    """랜드마크의 지면 발자국을 bbox 아래변으로 추정.
+    """
+    x1, _y1, x2, y2 = landmark.bbox
+    near = pixel_to_world(((x1 + x2) / 2.0, y2), intrinsics, extrinsic, ground_height)
+    left = pixel_to_world((x1, y2), intrinsics, extrinsic, ground_height)
+    right = pixel_to_world((x2, y2), intrinsics, extrinsic, ground_height)
+    if not (near.ok and left.ok and right.ok):
+        return None
+
+    camera_xy = extrinsic.position_world[:2]
+    near_xy = (near.point.x, near.point.y)
+    near_distance = math.dist(camera_xy, near_xy)
+    if near_distance == 0.0:
+        return None
+
+    width = math.dist((left.point.x, left.point.y), (right.point.x, right.point.y))
+    unit_x = (near_xy[0] - camera_xy[0]) / near_distance
+    unit_y = (near_xy[1] - camera_xy[1]) / near_distance
+    column = (near_xy[0] + unit_x * width / 2.0, near_xy[1] + unit_y * width / 2.0)
+    return column, near_distance + width
+
+
+def _looks_elevated(
+    pixel: Pixel,
+    landmark: Detection,
+    far_distance: float,
+    intrinsics: CameraIntrinsics,
+    extrinsic: CameraExtrinsic,
+    ground_height: float,
+) -> bool:
+    """대상이 랜드마크 위에 얹혀 보이는지를 bbox 기하만으로 판정.
+    """
+    x1, y1, x2, y2 = landmark.bbox
+    u, v = pixel
+    if not (x1 <= u <= x2 and y1 <= v <= y2):
+        return False
+
+    grounded = pixel_to_world(pixel, intrinsics, extrinsic, ground_height)
+    if not grounded.ok:
+        return False
+
+    camera_xy = extrinsic.position_world[:2]
+    return math.dist(camera_xy, (grounded.point.x, grounded.point.y)) > far_distance
+
+
+@dataclass(frozen=True)
+class _Support:
+    """대표 픽셀 ray의 깊이를 확정할 제약.
+
+    `column_xy`가 None이면 지면 평면, 값이 있으면 그 수평 위치의 연직선을 사용.
+    """
+
+    column_xy: Optional[Vec2] = None
+    reverted: bool = False
+
+    @property
+    def source(self) -> CoordSource:
+        if self.column_xy is not None:
+            return CoordSource.LANDMARK_COLUMN
+        return CoordSource.GROUND_REVERTED if self.reverted else CoordSource.DIRECT
+
+
+def _decide_support(
+    selected: SelectedTarget,
+    intrinsics: CameraIntrinsics,
+    extrinsic: CameraExtrinsic,
+    ground_height: float,
+) -> _Support:
+    """대상이 랜드마크 위에 얹혀 있는지 판정.
+
+    1차는 relation
+    2차는 bbox 기하
+
+    둘이 어긋나면 지면으로 되돌림.
+    """
+    landmark = selected.landmark_detection
+    if landmark is None:
+        return _Support()
+
+    footprint = _landmark_footprint(landmark, intrinsics, extrinsic, ground_height)
+    if footprint is None:
+        return _Support()
+    column_xy, far_distance = footprint
+
+    looks_elevated = _looks_elevated(
+        selected.representative_pixel,
+        landmark,
+        far_distance,
+        intrinsics,
+        extrinsic,
+        ground_height,
+    )
+    relation = (selected.relation or "").strip().lower()
+    claimed = relation in ELEVATED_RELATIONS if relation else looks_elevated
+
+    if not claimed:
+        return _Support()
+    if not looks_elevated:
+        return _Support(reverted=True)
+    return _Support(column_xy=column_xy)
+
+
 def _resolve_one_side(
     result: TransformResult,
     detection: Optional[Detection],
     intrinsics: CameraIntrinsics,
     extrinsic: CameraExtrinsic,
     ground_height: float,
+    support: _Support = _Support(),
 ) -> SubmissionCoord:
     """좌표 한쪽의 제출값을 결정. bbox 재시도까지만 담당.
     """
     if result.ok:
-        return SubmissionCoord(point=result.point, source=CoordSource.DIRECT)
+        return SubmissionCoord(point=result.point, source=support.source)
 
     retry = _retry_pixel(detection)
     if retry is not None:
-        retried = pixel_to_world(retry, intrinsics, extrinsic, ground_height)
+        retried = pixel_to_world(
+            retry, intrinsics, extrinsic, ground_height, support_column=support.column_xy
+        )
         if retried.ok:
             return SubmissionCoord(point=retried.point, source=CoordSource.BBOX_BOTTOM)
 
@@ -245,9 +399,21 @@ def transform_selected_target(
     if ground_height is None:
         return _both_sides_failed(TransformFailure.NO_GROUND_HEIGHT, extrinsic, ground_height)
 
+    # 대상만 지면 가정이 깨질 수 있음. 랜드마크(anchor)는 정의상 지면에 있음.
+    support = _decide_support(selected, intrinsics, extrinsic, ground_height)
     target = pixel_to_world(
-        selected.representative_pixel, intrinsics, extrinsic, ground_height
+        selected.representative_pixel,
+        intrinsics,
+        extrinsic,
+        ground_height,
+        support_column=support.column_xy,
     )
+    if support.column_xy is not None and not target.ok:
+        # 연직선 경로가 가드에 걸림.
+        support = _Support(reverted=True)
+        target = pixel_to_world(
+            selected.representative_pixel, intrinsics, extrinsic, ground_height
+        )
 
     #   - 명령에 랜드마크 이름이 있는데 탐지가 없음 -> 탐지 실패
     #   - 명령에 랜드마크 이름 자체가 없음          -> 정상
@@ -265,7 +431,7 @@ def transform_selected_target(
 
     # chain 진입 전 : 각자 자기 bbox로 재시도.
     target_submission = _resolve_one_side(
-        target, selected.detection, intrinsics, extrinsic, ground_height
+        target, selected.detection, intrinsics, extrinsic, ground_height, support
     )
     anchor_submission = _resolve_one_side(
         anchor, selected.landmark_detection, intrinsics, extrinsic, ground_height
