@@ -271,3 +271,46 @@ confidence threshold: 0.10
   camera re-selection을 수행하지 않는다.
 - 기본 Lightweight `416 / 0.10`, Precise preset, 공통 스키마는 변경하지 않는다.
 - 원본 Practice frame, 모델 가중치와 전체 실험 로그는 Git에 포함하지 않는다.
+
+## 6. Prompt embedding cache와 latency 계측
+
+실제 lf04 E2E에서 prompt 전환마다 MobileCLIP class embedding 생성이 반복되어
+약 22초가 소요됐다. Vision detector는 prompt tuple을 key로 text embedding을
+캐시하고, 같은 prompt로 다시 전환할 때 Ultralytics의
+`set_classes(classes, embeddings=...)`에 캐시 값을 전달한다.
+
+- 최초 prompt: embedding 생성 후 CPU cache 보관
+- 기존 prompt 재전환: cache hit, embedding 재생성 없음
+- 동일 prompt 연속 호출: `set_classes()`도 다시 호출하지 않음
+- 모델 head는 active class-state가 하나이므로 서로 다른 prompt 전환 시
+  `set_classes()` 호출 자체는 유지
+- cache는 detector instance 단위이며 첫 사용 cold-start 비용은 제거하지 않음
+
+호출 직후 `detector.last_timing`에서 다음 값을 확인할 수 있다.
+
+```python
+timing = detector.last_timing
+print(timing.to_dict())
+```
+
+- `prompt_changed`
+- `embedding_cache_hit`
+- `embedding_ms`
+- `set_classes_ms`
+- `predict_ms`
+- `total_ms`: 위 세 구간의 합
+
+prompt가 바뀐 호출은 같은 값을 INFO log로 남긴다. 기존
+`VisionDetectionBatch.inference_ms`는 호환성을 위해 계속 `predict_ms`만 의미한다.
+따라서 기존 offline ROI 약 20ms와 prompt cold-start 시간을 구분할 수 있다.
+
+로컬 RTX 4070 SUPER, Ultralytics `8.4.115`, 실제 lf04 `rig_1_a` frame에서
+`lightweight → picnic table → white sunscreen bottle → lightweight → picnic table`
+순서로 확인한 결과는 다음과 같다.
+
+- 첫 `picnic table`: embedding `1037.502ms`, set-classes `0.098ms`, predict `93.260ms`
+- 재전환 `lightweight`: cache hit, embedding `0ms`, set-classes `0.034ms`
+- 재전환 `picnic table`: cache hit, embedding `0ms`, set-classes `0.030ms`, predict `24.760ms`
+
+서버의 절대 시간은 다를 수 있지만, 실제 YOLOE에서도 cache hit 시 MobileCLIP
+embedding 재생성이 생략되는 것을 확인했다.

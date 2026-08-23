@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 from importlib import import_module
+import logging
 import math
 import os
 from pathlib import Path
@@ -27,6 +28,8 @@ from .types import DetectionBatch as VisionDetectionBatch
 # The Stage 1 runtime must never install packages or access GitHub implicitly.
 # Ultralytics reads this variable when its utility module is first imported.
 os.environ["YOLO_AUTOINSTALL"] = "false"
+
+LOGGER = logging.getLogger(__name__)
 
 
 DEFAULT_MODEL_PATH = Path("models/yoloe-26n-seg.pt")
@@ -98,6 +101,32 @@ class InferencePreset:
         """Return the shared target label for a visual prompt label."""
 
         return dict(self.label_aliases).get(model_label, model_label)
+
+
+@dataclass(frozen=True)
+class VisionInferenceTiming:
+    """Prompt activation and prediction timings for the latest Vision call."""
+
+    preset_name: str
+    prompts: tuple[str, ...]
+    prompt_changed: bool
+    embedding_cache_hit: Optional[bool]
+    embedding_ms: float
+    set_classes_ms: float
+    predict_ms: float
+    total_ms: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "preset_name": self.preset_name,
+            "prompts": list(self.prompts),
+            "prompt_changed": self.prompt_changed,
+            "embedding_cache_hit": self.embedding_cache_hit,
+            "embedding_ms": self.embedding_ms,
+            "set_classes_ms": self.set_classes_ms,
+            "predict_ms": self.predict_ms,
+            "total_ms": self.total_ms,
+        }
 
 
 DEFAULT_LIGHTWEIGHT_PRESET = InferencePreset(
@@ -300,6 +329,8 @@ class YOLOEVisionDetector:
         self._model = model
         self._model_was_injected = model is not None
         self._active_prompts: Optional[tuple[str, ...]] = None
+        self._prompt_embedding_cache: dict[tuple[str, ...], Any] = {}
+        self.last_timing: Optional[VisionInferenceTiming] = None
 
     def _load_model(self) -> Any:
         checkpoint = self.model_path.resolve()
@@ -328,6 +359,69 @@ class YOLOEVisionDetector:
         if self._model is None:
             self._model = self._load_model()
         return self._model
+
+    @staticmethod
+    def _cache_embedding(embedding: Any) -> Any:
+        """Keep a small CPU copy so cached prompt states survive device moves."""
+
+        cached = embedding
+        for operation in ("detach", "cpu", "clone"):
+            method = getattr(cached, operation, None)
+            if method is not None:
+                cached = method()
+        return cached
+
+    @staticmethod
+    def _embedding_for_model(model: Any, embedding: Any) -> Any:
+        """Move one cached embedding onto the model device when supported."""
+
+        move = getattr(embedding, "to", None)
+        parameters = getattr(getattr(model, "model", None), "parameters", None)
+        if move is None or parameters is None:
+            return embedding
+        try:
+            device = next(parameters()).device
+        except (StopIteration, TypeError):
+            return embedding
+        return move(device)
+
+    def _activate_prompts(
+        self,
+        model: Any,
+        prompts: tuple[str, ...],
+    ) -> tuple[bool, Optional[bool], float, float]:
+        """Install prompt classes, reusing public YOLOE text embeddings."""
+
+        if self._active_prompts == prompts:
+            return False, None, 0.0, 0.0
+
+        cache_hit: Optional[bool] = None
+        embedding_ms = 0.0
+        embeddings = None
+        get_text_pe = getattr(model, "get_text_pe", None)
+        if get_text_pe is not None:
+            cache_hit = prompts in self._prompt_embedding_cache
+            if cache_hit:
+                embeddings = self._embedding_for_model(
+                    model,
+                    self._prompt_embedding_cache[prompts],
+                )
+            else:
+                embedding_started = perf_counter()
+                embeddings = get_text_pe(list(prompts))
+                embedding_ms = (perf_counter() - embedding_started) * 1000.0
+                self._prompt_embedding_cache[prompts] = self._cache_embedding(
+                    embeddings
+                )
+
+        set_classes_started = perf_counter()
+        if embeddings is None:
+            model.set_classes(list(prompts))
+        else:
+            model.set_classes(list(prompts), embeddings)
+        set_classes_ms = (perf_counter() - set_classes_started) * 1000.0
+        self._active_prompts = prompts
+        return True, cache_hit, embedding_ms, set_classes_ms
 
     def detect(
         self,
@@ -576,15 +670,14 @@ class YOLOEVisionDetector:
             original_shape = None
 
         model = self._get_model()
-        if self._active_prompts != preset.prompts:
-            if self._model_was_injected:
-                model.set_classes(list(preset.prompts))
-            else:
-                # YOLOE resolves its MobileCLIP asset while prompt classes are
-                # installed, so keep this call beside the offline checkpoint.
-                with _working_directory(self.model_path.resolve().parent):
-                    model.set_classes(list(preset.prompts))
-            self._active_prompts = preset.prompts
+        if self._model_was_injected:
+            activation = self._activate_prompts(model, preset.prompts)
+        else:
+            # YOLOE resolves its MobileCLIP asset while prompt embeddings are
+            # generated, so keep cold-cache activation beside the checkpoint.
+            with _working_directory(self.model_path.resolve().parent):
+                activation = self._activate_prompts(model, preset.prompts)
+        prompt_changed, cache_hit, embedding_ms, set_classes_ms = activation
 
         started = perf_counter()
         results = model.predict(
@@ -594,7 +687,30 @@ class YOLOEVisionDetector:
             device=self.device,
             verbose=False,
         )
-        elapsed_ms = (perf_counter() - started) * 1000.0
+        predict_ms = (perf_counter() - started) * 1000.0
+        timing = VisionInferenceTiming(
+            preset_name=preset.name,
+            prompts=preset.prompts,
+            prompt_changed=prompt_changed,
+            embedding_cache_hit=cache_hit,
+            embedding_ms=round(embedding_ms, 3),
+            set_classes_ms=round(set_classes_ms, 3),
+            predict_ms=round(predict_ms, 3),
+            total_ms=round(embedding_ms + set_classes_ms + predict_ms, 3),
+        )
+        self.last_timing = timing
+        log = LOGGER.info if prompt_changed else LOGGER.debug
+        log(
+            "vision timing preset=%s prompt_changed=%s embedding_cache_hit=%s "
+            "embedding_ms=%.3f set_classes_ms=%.3f predict_ms=%.3f total_ms=%.3f",
+            timing.preset_name,
+            timing.prompt_changed,
+            timing.embedding_cache_hit,
+            timing.embedding_ms,
+            timing.set_classes_ms,
+            timing.predict_ms,
+            timing.total_ms,
+        )
         if not results:
             raise RuntimeError("YOLOE returned no result object")
 
@@ -643,6 +759,6 @@ class YOLOEVisionDetector:
             image_height=height,
             detections=tuple(detections),
             model_name="YOLOE-26N-Seg",
-            inference_ms=round(elapsed_ms, 3),
+            inference_ms=timing.predict_ms,
             timestamp_sec=timestamp_sec,
         )

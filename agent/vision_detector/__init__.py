@@ -8,6 +8,7 @@ from .detector import (
     DEFAULT_PRECISE_PRESET,
     DEFAULT_PROMPTS,
     InferencePreset,
+    VisionInferenceTiming,
     YOLOEVisionDetector,
 )
 from .image_adapter import RGBFrame, ROSImageAdapter
@@ -48,6 +49,7 @@ __all__ = [
     "GroundTruthBatch",
     "GroundTruthDetection",
     "InferencePreset",
+    "VisionInferenceTiming",
     "LatencyInput",
     "LatencyReport",
     "MUG_RESCUE_PRESET",
