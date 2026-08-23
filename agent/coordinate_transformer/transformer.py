@@ -3,9 +3,12 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from dataclasses import dataclass
 from typing import Optional, Tuple
+
+logger = logging.getLogger(__name__)
 
 from agent.coordinate_transformer.camera_pose_provider import CameraPoseProvider
 from agent.coordinate_transformer.types import (
@@ -249,10 +252,9 @@ def _landmark_footprint(
     intrinsics: CameraIntrinsics,
     extrinsic: CameraExtrinsic,
     ground_height: float,
-) -> Optional[Tuple[Vec2, float]]:
-    """랜드마크의 지면 발자국을 bbox 아래변으로 추정.
-    """
-    x1, _y1, x2, y2 = landmark.bbox
+) -> Optional["_FootprintEstimate"]:
+    """랜드마크의 지면 발자국을 bbox 아래변으로 추정."""
+    x1, y1, x2, y2 = landmark.bbox
     near = pixel_to_world(((x1 + x2) / 2.0, y2), intrinsics, extrinsic, ground_height)
     left = pixel_to_world((x1, y2), intrinsics, extrinsic, ground_height)
     right = pixel_to_world((x2, y2), intrinsics, extrinsic, ground_height)
@@ -268,8 +270,98 @@ def _landmark_footprint(
     width = math.dist((left.point.x, left.point.y), (right.point.x, right.point.y))
     unit_x = (near_xy[0] - camera_xy[0]) / near_distance
     unit_y = (near_xy[1] - camera_xy[1]) / near_distance
-    column = (near_xy[0] + unit_x * width / 2.0, near_xy[1] + unit_y * width / 2.0)
-    return column, near_distance + width
+    column_w2 = (near_xy[0] + unit_x * width / 2.0, near_xy[1] + unit_y * width / 2.0)
+
+    bbox_center = pixel_to_world(((x1 + x2) / 2.0, (y1 + y2) / 2.0), intrinsics, extrinsic, ground_height)
+    bbox_center_xy = (
+        (bbox_center.point.x, bbox_center.point.y) if bbox_center.ok else None
+    )
+
+    return _FootprintEstimate(
+        landmark_bbox=landmark.bbox,
+        near_xy=near_xy,
+        bbox_center_xy=bbox_center_xy,
+        width=width,
+        column_w2=column_w2,
+        far_distance=near_distance + width,
+    )
+
+
+@dataclass(frozen=True)
+class _FootprintEstimate:
+    landmark_bbox: BBox
+    near_xy: Vec2
+    bbox_center_xy: Optional[Vec2]
+    width: float
+    column_w2: Vec2
+    far_distance: float
+
+
+def _select_elevated_column(
+    target_pixel: Pixel,
+    footprint: _FootprintEstimate,
+    intrinsics: CameraIntrinsics,
+    extrinsic: CameraExtrinsic,
+    ground_height: float,
+) -> tuple[Vec2, str, Optional[float], Optional[str]]:
+    """Pick support column: bbox-center when target-ray intersection is valid, else W/2."""
+    origin, direction = pixel_to_ray(target_pixel, intrinsics, extrinsic)
+    column_w2 = footprint.column_w2
+
+    if footprint.bbox_center_xy is None:
+        return column_w2, "w2_fallback", None, "bbox_center_ground_unavailable"
+
+    bc_result = intersect_ray_with_vertical_line(
+        origin, direction, footprint.bbox_center_xy, ground_height
+    )
+    if bc_result.ok:
+        return (
+            footprint.bbox_center_xy,
+            "bbox_center",
+            bc_result.point.z,
+            None,
+        )
+
+    reason = (
+        bc_result.failure.value
+        if bc_result.failure is not None
+        else "intersection_failed"
+    )
+    return column_w2, "w2_fallback", None, reason
+
+
+def _log_support_column(
+    footprint: _FootprintEstimate,
+    *,
+    column_xy: Vec2,
+    column_source: str,
+    bbox_center_target_z: Optional[float],
+    bbox_center_valid: bool,
+    bbox_center_reason: Optional[str],
+) -> None:
+    logger.info(
+        "ct support landmark_bbox=%s near_xy=%s bbox_center_xy=%s width=%.4f col_w2=%s",
+        footprint.landmark_bbox,
+        footprint.near_xy,
+        footprint.bbox_center_xy,
+        footprint.width,
+        footprint.column_w2,
+    )
+    if bbox_center_valid:
+        logger.info(
+            "ct support candidate=bbox_center target_z=%s valid=True",
+            bbox_center_target_z,
+        )
+    else:
+        logger.info(
+            "ct support candidate=bbox_center valid=False reason=%s",
+            bbox_center_reason,
+        )
+    logger.info(
+        "ct support column_source=%s column_xy=%s",
+        column_source,
+        column_xy,
+    )
 
 
 def _looks_elevated(
@@ -304,6 +396,7 @@ class _Support:
 
     column_xy: Optional[Vec2] = None
     reverted: bool = False
+    column_source: Optional[str] = None
 
     @property
     def source(self) -> CoordSource:
@@ -317,40 +410,54 @@ def _decide_support(
     intrinsics: CameraIntrinsics,
     extrinsic: CameraExtrinsic,
     ground_height: float,
-) -> _Support:
+) -> tuple[_Support, Optional[_FootprintEstimate], Optional[str], Optional[float]]:
     """대상이 랜드마크 위에 얹혀 있는지 판정.
 
     1차는 relation
     2차는 bbox 기하
 
     둘이 어긋나면 지면으로 되돌림.
+
+    Returns ``(support, footprint, bbox_center_invalid_reason, bbox_center_target_z)``.
     """
     # 1차.
     relation = (selected.relation or "").strip().lower()
     if relation and relation not in ELEVATED_RELATIONS:
-        return _Support()
+        return _Support(), None, None, None
 
     landmark = selected.landmark_detection
     if landmark is None:
-        return _Support()
+        return _Support(), None, None, None
 
     footprint = _landmark_footprint(landmark, intrinsics, extrinsic, ground_height)
     if footprint is None:
-        return _Support()
-    column_xy, far_distance = footprint
+        return _Support(), None, None, None
 
     # 2차.
     looks_elevated = _looks_elevated(
         selected.representative_pixel,
         landmark,
-        far_distance,
+        footprint.far_distance,
         intrinsics,
         extrinsic,
         ground_height,
     )
     if not looks_elevated:
-        return _Support(reverted=bool(relation))
-    return _Support(column_xy=column_xy)
+        return _Support(reverted=bool(relation)), footprint, None, None
+
+    column_xy, column_source, bc_target_z, bc_reason = _select_elevated_column(
+        selected.representative_pixel,
+        footprint,
+        intrinsics,
+        extrinsic,
+        ground_height,
+    )
+    return (
+        _Support(column_xy=column_xy, column_source=column_source),
+        footprint,
+        bc_reason,
+        bc_target_z,
+    )
 
 
 def _resolve_one_side(
@@ -401,7 +508,18 @@ def transform_selected_target(
         return _both_sides_failed(TransformFailure.NO_GROUND_HEIGHT, extrinsic, ground_height)
 
     # 대상만 지면 가정이 깨질 수 있음. 랜드마크(anchor)는 정의상 지면에 있음.
-    support = _decide_support(selected, intrinsics, extrinsic, ground_height)
+    support, footprint, bc_reason, bc_target_z = _decide_support(
+        selected, intrinsics, extrinsic, ground_height
+    )
+    if footprint is not None and support.column_xy is not None:
+        _log_support_column(
+            footprint,
+            column_xy=support.column_xy,
+            column_source=support.column_source or "w2_fallback",
+            bbox_center_target_z=bc_target_z,
+            bbox_center_valid=support.column_source == "bbox_center",
+            bbox_center_reason=bc_reason,
+        )
     target = pixel_to_world(
         selected.representative_pixel,
         intrinsics,
