@@ -56,11 +56,19 @@ def _pipeline(
     precise: DetectionBatch,
     mug_rescue: DetectionBatch | None = None,
     mug_camera_rescue: Sequence[DetectionBatch] | None = None,
+    target_rescue: DetectionBatch | None = None,
+    target_camera_rescue: Sequence[DetectionBatch] | None = None,
     landmark_rescue: DetectionBatch | None = None,
     frames: Sequence[RGBFrame] | None = None,
     refreshed_frames: Sequence[RGBFrame] | None = None,
     refreshed_lightweight: Sequence[DetectionBatch] | None = None,
 ) -> Stage1RuntimePipeline:
+    effective_target_rescue = target_rescue if target_rescue is not None else mug_rescue
+    effective_target_camera_rescue = (
+        target_camera_rescue
+        if target_camera_rescue is not None
+        else mug_camera_rescue
+    )
     light_calls: List[int] = []
     light_frame_ids: List[List[int]] = []
     frame_provider_calls: List[int] = []
@@ -68,6 +76,8 @@ def _pipeline(
     mug_rescue_calls: List[str] = []
     mug_camera_rescue_calls: List[List[str]] = []
     mug_camera_rescue_frame_ids: List[List[int]] = []
+    target_rescue_calls: List[str] = []
+    target_camera_rescue_calls: List[List[str]] = []
     landmark_rescue_calls: List[str] = []
 
     initial_frames = list(frames) if frames is not None else [
@@ -103,20 +113,29 @@ def _pipeline(
 
     def mug_rescue_vision(frame: RGBFrame):
         mug_rescue_calls.append(frame.camera_id)
-        assert mug_rescue is not None
-        if mug_rescue.camera_id != frame.camera_id:
+        target_rescue_calls.append(frame.camera_id)
+        assert effective_target_rescue is not None
+        if effective_target_rescue.camera_id != frame.camera_id:
             return _batch(frame.camera_id, [])
-        return mug_rescue
+        return effective_target_rescue
 
     def mug_camera_rescue_vision(frames_in: Sequence[RGBFrame]):
-        mug_camera_rescue_calls.append([frame.camera_id for frame in frames_in])
+        ids = [frame.camera_id for frame in frames_in]
+        mug_camera_rescue_calls.append(ids)
+        target_camera_rescue_calls.append(ids)
         mug_camera_rescue_frame_ids.append([id(frame) for frame in frames_in])
-        assert mug_camera_rescue is not None
-        by_id = {batch.camera_id: batch for batch in mug_camera_rescue}
+        assert effective_target_camera_rescue is not None
+        by_id = {batch.camera_id: batch for batch in effective_target_camera_rescue}
         return [
             by_id.get(frame.camera_id, _batch(frame.camera_id, []))
             for frame in frames_in
         ]
+
+    def target_rescue_vision(frame: RGBFrame):
+        return mug_rescue_vision(frame)
+
+    def target_camera_rescue_vision(frames_in: Sequence[RGBFrame]):
+        return mug_camera_rescue_vision(frames_in)
 
     def landmark_rescue_vision(frame: RGBFrame):
         landmark_rescue_calls.append(frame.camera_id)
@@ -130,8 +149,12 @@ def _pipeline(
             *(batch.camera_id for batch in lightweight),
             *(batch.camera_id for batch in (refreshed_lightweight or ())),
             precise.camera_id,
-            *([mug_rescue.camera_id] if mug_rescue is not None else []),
-            *(batch.camera_id for batch in (mug_camera_rescue or ())),
+            *(
+                [effective_target_rescue.camera_id]
+                if effective_target_rescue is not None
+                else []
+            ),
+            *(batch.camera_id for batch in (effective_target_camera_rescue or ())),
             *([landmark_rescue.camera_id] if landmark_rescue is not None else []),
             *(frame.camera_id for frame in initial_frames),
             *(frame.camera_id for frame in second_frames),
@@ -144,9 +167,13 @@ def _pipeline(
         intrinsics_provider=lambda _c, _id: INTRINSICS,
         lightweight_vision=lightweight_vision,
         precise_vision=precise_vision,
-        mug_rescue_vision=mug_rescue_vision if mug_rescue is not None else None,
+        mug_rescue_vision=(
+            mug_rescue_vision if effective_target_rescue is not None else None
+        ),
         mug_camera_rescue_vision=(
-            mug_camera_rescue_vision if mug_camera_rescue is not None else None
+            mug_camera_rescue_vision
+            if effective_target_camera_rescue is not None
+            else None
         ),
         landmark_rescue_vision=(
             landmark_rescue_vision if landmark_rescue is not None else None
@@ -159,6 +186,8 @@ def _pipeline(
     pipeline._mug_rescue_calls = mug_rescue_calls  # type: ignore[attr-defined]
     pipeline._mug_camera_rescue_calls = mug_camera_rescue_calls  # type: ignore[attr-defined]
     pipeline._mug_camera_rescue_frame_ids = mug_camera_rescue_frame_ids  # type: ignore[attr-defined]
+    pipeline._target_rescue_calls = target_rescue_calls  # type: ignore[attr-defined]
+    pipeline._target_camera_rescue_calls = target_camera_rescue_calls  # type: ignore[attr-defined]
     pipeline._landmark_rescue_calls = landmark_rescue_calls  # type: ignore[attr-defined]
     pipeline._initial_frames = initial_frames  # type: ignore[attr-defined]
     pipeline._refreshed_frames = second_frames  # type: ignore[attr-defined]
@@ -447,6 +476,13 @@ class TestStage1RuntimeMugRescue(unittest.TestCase):
             CAM,
             [
                 Detection(
+                    label="red mug",
+                    confidence=0.9,
+                    bbox=(100.0, 100.0, 200.0, 200.0),
+                    camera_id=CAM,
+                    representative_pixel=(150.0, 200.0),
+                ),
+                Detection(
                     label="picnic table",
                     confidence=0.9,
                     bbox=(300.0, 300.0, 500.0, 450.0),
@@ -454,7 +490,17 @@ class TestStage1RuntimeMugRescue(unittest.TestCase):
                 ),
             ],
         )
-        precise = light
+        precise = _batch(
+            CAM,
+            [
+                Detection(
+                    label="picnic table",
+                    confidence=0.9,
+                    bbox=(300.0, 300.0, 500.0, 450.0),
+                    camera_id=CAM,
+                ),
+            ],
+        )
         rescue = _batch(
             CAM,
             [
@@ -486,6 +532,13 @@ class TestStage1RuntimeMugRescue(unittest.TestCase):
             CAM,
             [
                 Detection(
+                    label="red mug",
+                    confidence=0.9,
+                    bbox=(100.0, 100.0, 200.0, 200.0),
+                    camera_id=CAM,
+                    representative_pixel=(150.0, 200.0),
+                ),
+                Detection(
                     label="picnic table",
                     confidence=0.9,
                     bbox=(300.0, 300.0, 500.0, 450.0),
@@ -493,7 +546,17 @@ class TestStage1RuntimeMugRescue(unittest.TestCase):
                 ),
             ],
         )
-        precise = light
+        precise = _batch(
+            CAM,
+            [
+                Detection(
+                    label="picnic table",
+                    confidence=0.9,
+                    bbox=(300.0, 300.0, 500.0, 450.0),
+                    camera_id=CAM,
+                ),
+            ],
+        )
         empty_rescue = _batch(CAM, [])
         pipeline = _pipeline(
             lightweight=[light], precise=precise, mug_rescue=empty_rescue
@@ -571,29 +634,18 @@ class TestStage1MugFreshFrameRescue(unittest.TestCase):
                 ),
             ],
         )
-        unused = _batch(
-            CAM,
-            [
-                Detection(
-                    label="mug",
-                    confidence=0.99,
-                    bbox=(1.0, 1.0, 2.0, 2.0),
-                    camera_id=CAM,
-                    representative_pixel=(1.5, 2.0),
-                ),
-            ],
-        )
         pipeline = _pipeline(
             lightweight=[empty],
             refreshed_lightweight=[recovered],
             precise=precise,
             mug_rescue=precise_rescue,
-            mug_camera_rescue=[unused],
+            mug_camera_rescue=[_batch(CAM, [])],
         )
         result = pipeline.run(command, client=object())
         self.assertEqual(result.target_type, "mug")
-        self.assertEqual(pipeline._mug_camera_rescue_calls, [])
-        self.assertTrue(pipeline.last_trace.used_refreshed_lightweight)
+        self.assertEqual(pipeline._mug_camera_rescue_calls, [[CAM]])
+        self.assertFalse(pipeline.last_trace.used_refreshed_lightweight)
+        self.assertEqual(pipeline.last_trace.mug_camera_rescue_calls, 1)
         self.assertEqual(pipeline.last_trace.mug_rescue_calls, 1)
 
     def test_landmark_single_candidate_narrows_highres_inputs(self):
@@ -834,7 +886,7 @@ class TestStage1MugFreshFrameRescue(unittest.TestCase):
         result = pipeline.run(command, client=object())
         self.assertEqual(result.camera_id, CAM)
 
-    def test_non_mug_skips_fresh_refresh_and_rescue(self):
+    def test_non_mug_missing_target_runs_generic_rescue(self):
         command = "Find the sunblock beside the picnic table."
         empty = _batch(CAM, [])
         unused = _batch(
@@ -852,15 +904,17 @@ class TestStage1MugFreshFrameRescue(unittest.TestCase):
         pipeline = _pipeline(
             lightweight=[empty],
             precise=empty,
-            mug_camera_rescue=[unused],
+            target_camera_rescue=[_batch(CAM, [])],
         )
         with self.assertRaises(ResultBuildError) as ctx:
             pipeline.run(command, client=object())
         self.assertEqual(ctx.exception.which, "camera_selection")
-        self.assertEqual(len(pipeline._frame_provider_calls), 1)
-        self.assertEqual(pipeline._light_calls, [1])
-        self.assertEqual(pipeline._mug_camera_rescue_calls, [])
-        self.assertEqual(pipeline.last_trace.mug_fresh_frame_calls, 0)
+        self.assertEqual(len(pipeline._frame_provider_calls), 2)
+        self.assertEqual(pipeline._light_calls, [1, 1])
+        self.assertEqual(pipeline._target_camera_rescue_calls, [[CAM]])
+        self.assertEqual(pipeline.last_trace.target_camera_rescue_calls, 1)
+        self.assertFalse(pipeline.last_trace.used_target_camera_rescue)
+        self.assertEqual(pipeline.last_trace.mug_fresh_frame_calls, 1)
 
     def test_initial_success_skips_refresh_path(self):
         command = "Find the mug on the picnic table."
@@ -1305,6 +1359,13 @@ class TestStage1LightweightLandmarkFallback(unittest.TestCase):
             CAM,
             [
                 Detection(
+                    label="red mug",
+                    confidence=0.9,
+                    bbox=(100.0, 100.0, 200.0, 200.0),
+                    camera_id=CAM,
+                    representative_pixel=(150.0, 200.0),
+                ),
+                Detection(
                     label="picnic table",
                     confidence=0.9,
                     bbox=(300.0, 300.0, 500.0, 450.0),
@@ -1312,7 +1373,17 @@ class TestStage1LightweightLandmarkFallback(unittest.TestCase):
                 ),
             ],
         )
-        precise = light
+        precise = _batch(
+            CAM,
+            [
+                Detection(
+                    label="picnic table",
+                    confidence=0.9,
+                    bbox=(300.0, 300.0, 500.0, 450.0),
+                    camera_id=CAM,
+                ),
+            ],
+        )
         rescue = _batch(
             CAM,
             [
@@ -1778,6 +1849,439 @@ class TestStage1LandmarkRescueFallback(unittest.TestCase):
                 for line in cm.output
             )
         )
+
+
+class TestGenericTargetRescue(unittest.TestCase):
+    def test_t1_tumbler_rescue_overrides_landmark_fallback_camera(self):
+        """lf02-like: bench conf picks wrong camera until target rescue finds tumbler."""
+        command = "Find the tumbler on the bench."
+        rig_1_a = "rig_1_a"
+        rig_3_b = "rig_3_b"
+        initial = [
+            _batch(
+                rig_1_a,
+                [
+                    Detection(
+                        label="bench",
+                        confidence=0.55,
+                        bbox=(10.0, 10.0, 80.0, 80.0),
+                        camera_id=rig_1_a,
+                    ),
+                ],
+            ),
+            _batch(
+                rig_3_b,
+                [
+                    Detection(
+                        label="bench",
+                        confidence=0.648,
+                        bbox=(10.0, 10.0, 80.0, 80.0),
+                        camera_id=rig_3_b,
+                    ),
+                ],
+            ),
+        ]
+        rescue = [
+            _batch(
+                rig_1_a,
+                [
+                    Detection(
+                        label="tumbler",
+                        confidence=0.42,
+                        bbox=(20.0, 20.0, 40.0, 40.0),
+                        camera_id=rig_1_a,
+                        representative_pixel=(30.0, 40.0),
+                    ),
+                ],
+            ),
+            _batch(rig_3_b, []),
+        ]
+        precise = _batch(
+            rig_1_a,
+            [
+                Detection(
+                    label="tumbler",
+                    confidence=0.45,
+                    bbox=(20.0, 20.0, 40.0, 40.0),
+                    camera_id=rig_1_a,
+                    representative_pixel=(30.0, 40.0),
+                ),
+                Detection(
+                    label="bench",
+                    confidence=0.55,
+                    bbox=(10.0, 10.0, 80.0, 80.0),
+                    camera_id=rig_1_a,
+                ),
+            ],
+        )
+        pipeline = _pipeline(
+            lightweight=initial,
+            refreshed_lightweight=initial,
+            precise=precise,
+            target_camera_rescue=rescue,
+            frames=[_frame(rig_1_a, tag=b"\x11"), _frame(rig_3_b, tag=b"\x11")],
+            refreshed_frames=[_frame(rig_1_a, tag=b"\x22"), _frame(rig_3_b, tag=b"\x22")],
+        )
+        result = pipeline.run(command, client=object())
+        self.assertEqual(result.camera_id, rig_1_a)
+        self.assertEqual(result.target_type, "tumbler")
+        self.assertEqual(pipeline.last_trace.target_camera_rescue_calls, 1)
+        self.assertTrue(pipeline.last_trace.used_target_camera_rescue)
+        self.assertEqual(pipeline._target_camera_rescue_calls, [[rig_1_a, rig_3_b]])
+
+    def test_t2_target_present_skips_all_rescue(self):
+        command = "Find the tumbler on the bench."
+        light = _batch(
+            CAM,
+            [
+                Detection(
+                    label="tumbler",
+                    confidence=0.9,
+                    bbox=(100.0, 100.0, 200.0, 200.0),
+                    camera_id=CAM,
+                    representative_pixel=(150.0, 200.0),
+                ),
+                Detection(
+                    label="bench",
+                    confidence=0.85,
+                    bbox=(300.0, 300.0, 500.0, 450.0),
+                    camera_id=CAM,
+                ),
+            ],
+        )
+        pipeline = _pipeline(
+            lightweight=[light],
+            precise=light,
+            target_camera_rescue=[_batch(CAM, [])],
+            target_rescue=_batch(CAM, []),
+        )
+        result = pipeline.run(command, client=object())
+        self.assertEqual(result.target_type, "tumbler")
+        self.assertEqual(pipeline.last_trace.target_camera_rescue_calls, 0)
+        self.assertEqual(pipeline.last_trace.target_rescue_calls, 0)
+        self.assertEqual(pipeline.last_trace.mug_fresh_frame_calls, 0)
+        self.assertEqual(pipeline._target_camera_rescue_calls, [])
+        self.assertEqual(pipeline._target_rescue_calls, [])
+
+    def test_t3_landmark_candidates_limit_camera_rescue(self):
+        command = "Find the tumbler on the bench."
+        cams = ["cam_a", "cam_b", "cam_c"]
+        initial = [
+            _batch(
+                "cam_a",
+                [
+                    Detection(
+                        label="bench",
+                        confidence=0.6,
+                        bbox=(1.0, 1.0, 2.0, 2.0),
+                        camera_id="cam_a",
+                    ),
+                ],
+            ),
+            _batch("cam_b", []),
+            _batch(
+                "cam_c",
+                [
+                    Detection(
+                        label="bench",
+                        confidence=0.5,
+                        bbox=(1.0, 1.0, 2.0, 2.0),
+                        camera_id="cam_c",
+                    ),
+                ],
+            ),
+        ]
+        rescue = [_batch("cam_a", []), _batch("cam_c", [])]
+        pipeline = _pipeline(
+            lightweight=initial,
+            refreshed_lightweight=initial,
+            precise=rescue[0],
+            target_camera_rescue=rescue,
+            frames=[_frame(c, tag=b"\x11") for c in cams],
+            refreshed_frames=[_frame(c, tag=b"\x22") for c in cams],
+        )
+        with self.assertRaises(ResultBuildError):
+            pipeline.run(command, client=object())
+        self.assertEqual(pipeline._target_camera_rescue_calls, [["cam_a", "cam_c"]])
+        self.assertEqual(pipeline.last_trace.target_camera_rescue_calls, 1)
+
+    def test_t4_no_landmark_candidates_rescue_all_cameras(self):
+        command = "Find the tumbler on the bench."
+        cams = ["cam_a", "cam_b", "cam_c"]
+        empty = [_batch(cam, []) for cam in cams]
+        rescue = empty
+        pipeline = _pipeline(
+            lightweight=empty,
+            refreshed_lightweight=empty,
+            precise=empty[0],
+            target_camera_rescue=rescue,
+            frames=[_frame(c, tag=b"\x11") for c in cams],
+            refreshed_frames=[_frame(c, tag=b"\x22") for c in cams],
+        )
+        with self.assertRaises(ResultBuildError):
+            pipeline.run(command, client=object())
+        self.assertEqual(pipeline._target_camera_rescue_calls, [cams])
+
+    def test_t5_precise_target_rescue_recovers_tumbler(self):
+        command = "Find the tumbler on the bench."
+        light = _batch(
+            CAM,
+            [
+                Detection(
+                    label="tumbler",
+                    confidence=0.9,
+                    bbox=(100.0, 100.0, 200.0, 200.0),
+                    camera_id=CAM,
+                    representative_pixel=(150.0, 200.0),
+                ),
+                Detection(
+                    label="bench",
+                    confidence=0.85,
+                    bbox=(300.0, 300.0, 500.0, 450.0),
+                    camera_id=CAM,
+                ),
+            ],
+        )
+        precise = _batch(
+            CAM,
+            [
+                Detection(
+                    label="bench",
+                    confidence=0.9,
+                    bbox=(300.0, 300.0, 500.0, 450.0),
+                    camera_id=CAM,
+                ),
+            ],
+        )
+        rescue = _batch(
+            CAM,
+            [
+                Detection(
+                    label="tumbler",
+                    confidence=0.35,
+                    bbox=(100.0, 100.0, 140.0, 140.0),
+                    camera_id=CAM,
+                    representative_pixel=(120.0, 140.0),
+                ),
+            ],
+        )
+        pipeline = _pipeline(
+            lightweight=[light], precise=precise, target_rescue=rescue
+        )
+        result = pipeline.run(command, client=object())
+        self.assertEqual(result.target_type, "tumbler")
+        self.assertEqual(pipeline.last_trace.target_rescue_calls, 1)
+        self.assertTrue(pipeline.last_trace.used_target_rescue)
+        self.assertEqual(pipeline._target_rescue_calls, [CAM])
+
+    def test_t6_camera_rescue_miss_keeps_landmark_fallback_then_fails(self):
+        command = "Find the tumbler on the bench."
+        rig_3_b = "rig_3_b"
+        initial = [
+            _batch(
+                rig_3_b,
+                [
+                    Detection(
+                        label="bench",
+                        confidence=0.65,
+                        bbox=(10.0, 10.0, 80.0, 80.0),
+                        camera_id=rig_3_b,
+                    ),
+                ],
+            ),
+        ]
+        precise = _batch(
+            rig_3_b,
+            [
+                Detection(
+                    label="bench",
+                    confidence=0.7,
+                    bbox=(10.0, 10.0, 80.0, 80.0),
+                    camera_id=rig_3_b,
+                ),
+                Detection(
+                    label="person",
+                    confidence=0.8,
+                    bbox=(1.0, 1.0, 2.0, 2.0),
+                    camera_id=rig_3_b,
+                ),
+            ],
+        )
+        pipeline = _pipeline(
+            lightweight=initial,
+            refreshed_lightweight=initial,
+            precise=precise,
+            target_camera_rescue=[_batch(rig_3_b, [])],
+        )
+        with self.assertRaises(ResultBuildError) as ctx:
+            pipeline.run(command, client=object())
+        self.assertEqual(ctx.exception.which, "target_selection")
+        self.assertEqual(pipeline.last_trace.selected_camera_id, rig_3_b)
+        self.assertEqual(pipeline.last_trace.target_camera_rescue_calls, 1)
+        self.assertFalse(pipeline.last_trace.used_target_camera_rescue)
+
+    def test_t7_precise_target_rescue_validation_failure_does_not_abort(self):
+        command = "Find the tumbler on the bench."
+        light = _batch(
+            CAM,
+            [
+                Detection(
+                    label="tumbler",
+                    confidence=0.9,
+                    bbox=(100.0, 100.0, 200.0, 200.0),
+                    camera_id=CAM,
+                    representative_pixel=(150.0, 200.0),
+                ),
+                Detection(
+                    label="bench",
+                    confidence=0.85,
+                    bbox=(300.0, 300.0, 500.0, 450.0),
+                    camera_id=CAM,
+                ),
+            ],
+        )
+        precise = _batch(
+            CAM,
+            [
+                Detection(
+                    label="bench",
+                    confidence=0.9,
+                    bbox=(300.0, 300.0, 500.0, 450.0),
+                    camera_id=CAM,
+                ),
+            ],
+        )
+        bad_rescue = DetectionBatch(
+            camera_id=CAM,
+            image_width=2,
+            image_height=2,
+            detections=(
+                Detection(
+                    label="tumbler",
+                    confidence=0.42,
+                    bbox=(0.0, 0.0, 2.0, 2.0),
+                    camera_id=CAM,
+                    representative_pixel=(1.0, 2.0),
+                ),
+            ),
+        )
+        pipeline = _pipeline(
+            lightweight=[light],
+            precise=precise,
+            target_rescue=bad_rescue,
+        )
+        with self.assertLogs("agent.stage1_runtime", level="WARNING") as cm:
+            with self.assertRaises(ResultBuildError) as ctx:
+                pipeline.run(command, client=object())
+        self.assertEqual(ctx.exception.which, "target_selection")
+        self.assertEqual(pipeline.last_trace.target_rescue_calls, 1)
+        self.assertFalse(pipeline.last_trace.used_target_rescue)
+        self.assertTrue(
+            any(
+                "target rescue failed" in line and "image size mismatch" in line
+                for line in cm.output
+            )
+        )
+
+    def test_t8_mug_camera_and_precise_rescue_regression(self):
+        command = "Find the mug on the picnic table."
+        empty = _batch(CAM, [])
+        rescue = _batch(
+            CAM,
+            [
+                Detection(
+                    label="red mug",
+                    confidence=0.4,
+                    bbox=(10.0, 10.0, 40.0, 40.0),
+                    camera_id=CAM,
+                    representative_pixel=(25.0, 40.0),
+                ),
+            ],
+        )
+        precise_rescue = _batch(
+            CAM,
+            [
+                Detection(
+                    label="mug",
+                    confidence=0.35,
+                    bbox=(100.0, 100.0, 140.0, 140.0),
+                    camera_id=CAM,
+                    representative_pixel=(120.0, 140.0),
+                ),
+            ],
+        )
+        precise = _batch(
+            CAM,
+            [
+                Detection(
+                    label="picnic table",
+                    confidence=0.8,
+                    bbox=(300.0, 300.0, 500.0, 450.0),
+                    camera_id=CAM,
+                ),
+            ],
+        )
+        pipeline = _pipeline(
+            lightweight=[empty],
+            refreshed_lightweight=[empty],
+            precise=precise,
+            mug_camera_rescue=[rescue],
+            mug_rescue=precise_rescue,
+        )
+        result = pipeline.run(command, client=object())
+        self.assertEqual(result.target_type, "mug")
+        self.assertEqual(pipeline.last_trace.mug_camera_rescue_calls, 1)
+        self.assertTrue(pipeline.last_trace.used_mug_camera_rescue)
+        self.assertEqual(pipeline.last_trace.mug_rescue_calls, 1)
+        self.assertTrue(pipeline.last_trace.used_mug_rescue)
+
+    def test_t9_landmark_and_target_rescue_both_used_for_mug(self):
+        command = "Find the mug on the picnic table."
+        light = _batch(
+            CAM,
+            [
+                Detection(
+                    label="red mug",
+                    confidence=0.91,
+                    bbox=(100.0, 100.0, 200.0, 200.0),
+                    camera_id=CAM,
+                    representative_pixel=(150.0, 200.0),
+                ),
+            ],
+        )
+        precise = _batch(
+            CAM,
+            [
+                Detection(
+                    label="red mug",
+                    confidence=0.95,
+                    bbox=(100.0, 100.0, 200.0, 200.0),
+                    camera_id=CAM,
+                    representative_pixel=(150.0, 200.0),
+                ),
+            ],
+        )
+        landmark_rescue_batch = _batch(
+            CAM,
+            [
+                Detection(
+                    label="picnic table",
+                    confidence=0.42,
+                    bbox=(300.0, 300.0, 500.0, 450.0),
+                    camera_id=CAM,
+                ),
+            ],
+        )
+        pipeline = _pipeline(
+            lightweight=[light],
+            precise=precise,
+            landmark_rescue=landmark_rescue_batch,
+        )
+        result = pipeline.run(command, client=object())
+        self.assertEqual(result.target_type, "mug")
+        self.assertEqual(pipeline.last_trace.landmark_rescue_calls, 1)
+        self.assertTrue(pipeline.last_trace.used_landmark_rescue)
+        self.assertEqual(pipeline.last_trace.target_rescue_calls, 0)
 
 
 if __name__ == "__main__":

@@ -22,6 +22,7 @@ from agent.vision_detector import (
     VisionDetectionBatch,
     YOLOEVisionDetector,
     landmark_rescue_preset,
+    target_rescue_preset,
 )
 from agent.vision_detector.detector import _require_offline_clip_dependency
 
@@ -358,6 +359,16 @@ class YOLOEVisionDetectorTests(unittest.TestCase):
         bench = landmark_rescue_preset("bench")
         self.assertEqual(bench.prompts, ("bench",))
         self.assertEqual(bench.name, "landmark-rescue-bench")
+
+    def test_target_rescue_preset_reuses_mug_and_builds_generic(self):
+        mug = target_rescue_preset("mug")
+        self.assertIs(mug, MUG_RESCUE_PRESET)
+
+        tumbler = target_rescue_preset("tumbler")
+        self.assertEqual(tumbler.prompts, ("tumbler",))
+        self.assertEqual(tumbler.image_size, 1280)
+        self.assertEqual(tumbler.confidence, 0.25)
+        self.assertEqual(tumbler.name, "target-rescue-tumbler")
 
     def test_visual_prompt_alias_preserves_canonical_common_label(self):
         model = FakeModel(

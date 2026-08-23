@@ -19,6 +19,26 @@ MUG_RESCUE_PRESET = InferencePreset(
     label_aliases=(("red mug", "mug"),),
 )
 
+_TARGET_RESCUE_IMAGE_SIZE = 1280
+_TARGET_RESCUE_CONFIDENCE = 0.25
+
+
+def target_rescue_preset(target: str) -> InferencePreset:
+    """Build a one-prompt preset for ``parsed.target`` targeted rescue."""
+    canonical = normalize_label(target)
+    if not canonical:
+        raise ValueError("target must not be empty")
+    if canonical == "mug":
+        return MUG_RESCUE_PRESET
+    slug = canonical.replace(" ", "-")
+    return InferencePreset(
+        name=f"target-rescue-{slug}",
+        prompts=(canonical,),
+        confidence=_TARGET_RESCUE_CONFIDENCE,
+        image_size=_TARGET_RESCUE_IMAGE_SIZE,
+    )
+
+
 # Targeted landmark pass: higher resolution than lightweight (416) so open-vocab
 # can distinguish requested landmarks without re-running all DEFAULT_PROMPTS.
 _LANDMARK_RESCUE_IMAGE_SIZE = 1280
@@ -40,4 +60,4 @@ def landmark_rescue_preset(landmark: str) -> InferencePreset:
     )
 
 
-__all__ = ["MUG_RESCUE_PRESET", "landmark_rescue_preset"]
+__all__ = ["MUG_RESCUE_PRESET", "landmark_rescue_preset", "target_rescue_preset"]
