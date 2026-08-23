@@ -32,9 +32,14 @@ from agent.vision_detector import (
     YOLOEVisionDetector,
     landmark_rescue_preset,
     target_rescue_preset,
+    target_roi_rescue_preset,
 )
+from agent.vision_detector.rescue import ROIRescuePreset
 
 logger = logging.getLogger(__name__)
+
+# Upper bound on landmark-ROI inference calls during camera recovery (not target-specific).
+_MAX_TARGET_ROI_LANDMARK_SOURCES = 8
 
 
 @dataclass
@@ -48,6 +53,7 @@ class Stage1Timings:
     refreshed_lightweight_ms: float = 0.0
     mug_camera_rescue_ms: float = 0.0
     target_camera_rescue_ms: float = 0.0
+    target_roi_rescue_ms: float = 0.0
     precise_ms: float = 0.0
     select_target_ms: float = 0.0
     ct_ms: float = 0.0
@@ -86,6 +92,10 @@ class Stage1RunTrace:
     used_mug_rescue: bool = False
     target_camera_rescue_calls: int = 0
     used_target_camera_rescue: bool = False
+    target_roi_rescue_calls: int = 0
+    used_target_roi_rescue: bool = False
+    target_roi_landmark_rescue_calls: int = 0
+    target_roi_hit_camera_count: int = 0
     target_rescue_calls: int = 0
     used_target_rescue: bool = False
     landmark_rescue_calls: int = 0
@@ -105,6 +115,7 @@ MugCameraRescueVisionFn = Callable[[Sequence[RGBFrame]], Sequence[DetectionBatch
 LandmarkRescueVisionFn = Callable[[RGBFrame], DetectionBatch]
 TargetRescueVisionFn = Callable[[RGBFrame], DetectionBatch]
 TargetCameraRescueVisionFn = Callable[[Sequence[RGBFrame]], Sequence[DetectionBatch]]
+TargetRoiRescueVisionFn = Callable[[RGBFrame, Sequence[float]], DetectionBatch]
 
 
 def _detection_detail(batch: DetectionBatch) -> list[tuple[str, str, float]]:
@@ -248,6 +259,7 @@ class Stage1RuntimePipeline:
         landmark_rescue_vision: Optional[LandmarkRescueVisionFn] = None,
         target_rescue_vision: Optional[TargetRescueVisionFn] = None,
         target_camera_rescue_vision: Optional[TargetCameraRescueVisionFn] = None,
+        target_roi_rescue_vision: Optional[TargetRoiRescueVisionFn] = None,
     ) -> None:
         self._detector = detector
         self._pose_provider = pose_provider
@@ -263,6 +275,7 @@ class Stage1RuntimePipeline:
         self._landmark_rescue_vision = landmark_rescue_vision
         self._target_rescue_vision = target_rescue_vision
         self._target_camera_rescue_vision = target_camera_rescue_vision
+        self._target_roi_rescue_vision = target_roi_rescue_vision
         self.last_trace: Optional[Stage1RunTrace] = None
 
     @staticmethod
@@ -377,6 +390,251 @@ class Stage1RuntimePipeline:
                     candidates.append(batch.camera_id)
                     break
         return candidates
+
+    @staticmethod
+    def _canonical_landmark_detections(
+        parsed: ParsedCommand,
+        batches: Sequence[DetectionBatch],
+    ) -> List[tuple[str, Detection]]:
+        """Return ``(camera_id, detection)`` pairs for the parsed canonical landmark."""
+        landmark_raw = parsed.landmark
+        if not landmark_raw:
+            return []
+        desired = normalize_label(landmark_raw)
+        if not desired or desired == "unknown":
+            return []
+        found: List[tuple[str, Detection]] = []
+        for batch in sorted(batches, key=lambda item: item.camera_id):
+            matches = [
+                det
+                for det in batch.detections
+                if normalize_label(det.label) == desired
+            ]
+            for det in sorted(matches, key=lambda item: -item.confidence):
+                found.append((batch.camera_id, det))
+        return found
+
+    @staticmethod
+    def _bounded_landmark_roi_sources(
+        sources: Sequence[tuple[str, Detection]],
+    ) -> List[tuple[str, Detection]]:
+        """Deterministic, capped landmark bbox list for ROI inference."""
+        ordered = sorted(
+            sources,
+            key=lambda item: (item[0], -item[1].confidence),
+        )
+        return list(ordered[:_MAX_TARGET_ROI_LANDMARK_SOURCES])
+
+    def _run_target_roi_rescue(
+        self,
+        frame: RGBFrame,
+        landmark_det: Detection,
+        roi_config: ROIRescuePreset,
+    ) -> DetectionBatch:
+        if self._target_roi_rescue_vision is not None:
+            return self._target_roi_rescue_vision(frame, landmark_det.bbox)
+        detector = self._ensure_detector()
+        return detector.detect_region(
+            frame=frame,
+            roi_bbox=landmark_det.bbox,
+            preset=roi_config.inference_preset,
+            padding_ratio=roi_config.padding_ratio,
+        )
+
+    def _discover_landmarks_for_roi(
+        self,
+        parsed: ParsedCommand,
+        frames: Sequence[RGBFrame],
+        trace: Stage1RunTrace,
+        timings: Stage1Timings,
+    ) -> List[tuple[str, Detection]]:
+        """Best-effort canonical landmark discovery for camera-stage ROI rescue."""
+        landmark_raw = parsed.landmark
+        if not landmark_raw:
+            return []
+        desired = normalize_label(landmark_raw)
+        if not desired or desired == "unknown":
+            return []
+
+        logger.info(
+            "target roi landmark discovery start landmark=%s cameras=%d",
+            desired,
+            len(frames),
+        )
+        discovered: List[tuple[str, Detection]] = []
+        for frame in sorted(frames, key=lambda item: item.camera_id):
+            if trace.target_roi_landmark_rescue_calls >= _MAX_TARGET_ROI_LANDMARK_SOURCES:
+                break
+            try:
+                t_rescue = time.perf_counter()
+                rescue_batch = self._run_landmark_rescue(frame, landmark_raw)
+                timings.target_roi_rescue_ms += (
+                    time.perf_counter() - t_rescue
+                ) * 1000.0
+                trace.target_roi_landmark_rescue_calls += 1
+            except Exception as exc:
+                logger.warning(
+                    "target roi landmark discovery failed camera=%s landmark=%s reason=%s",
+                    frame.camera_id,
+                    desired,
+                    exc,
+                    exc_info=True,
+                )
+                continue
+
+            try:
+                if rescue_batch.camera_id != frame.camera_id:
+                    raise ResultBuildError(
+                        "landmark rescue batch camera_id does not match frame: "
+                        f"{rescue_batch.camera_id!r} != {frame.camera_id!r}",
+                        which="camera_id",
+                    )
+                for det in rescue_batch.detections:
+                    if normalize_label(det.label) == desired:
+                        discovered.append((frame.camera_id, det))
+                        logger.info(
+                            "target roi landmark discovery hit camera=%s landmark=%s",
+                            frame.camera_id,
+                            desired,
+                        )
+                        break
+            except ResultBuildError as exc:
+                logger.warning(
+                    "target roi landmark discovery failed camera=%s landmark=%s reason=%s",
+                    frame.camera_id,
+                    desired,
+                    exc,
+                )
+
+        if not discovered:
+            logger.info(
+                "target roi landmark discovery miss landmark=%s",
+                desired,
+            )
+        return discovered
+
+    def _try_target_roi_camera_rescue(
+        self,
+        parsed: ParsedCommand,
+        refreshed_frames: Sequence[RGBFrame],
+        lightweight_batches: Sequence[DetectionBatch],
+        roi_config: ROIRescuePreset,
+        trace: Stage1RunTrace,
+        timings: Stage1Timings,
+    ) -> tuple[List[DetectionBatch], bool]:
+        """Run validated landmark-ROI target rescue before full-frame fallback."""
+        desired = normalize_label(parsed.target)
+        frames_by_id = {frame.camera_id: frame for frame in refreshed_frames}
+
+        landmark_sources = self._bounded_landmark_roi_sources(
+            self._canonical_landmark_detections(parsed, lightweight_batches)
+        )
+        for camera_id, landmark_det in landmark_sources:
+            logger.info(
+                "target roi rescue landmark source=refreshed_lightweight camera=%s",
+                camera_id,
+            )
+
+        if not landmark_sources:
+            landmark_sources = self._bounded_landmark_roi_sources(
+                self._discover_landmarks_for_roi(
+                    parsed, refreshed_frames, trace, timings
+                )
+            )
+            for camera_id, _ in landmark_sources:
+                logger.info(
+                    "target roi rescue landmark source=landmark_rescue camera=%s",
+                    camera_id,
+                )
+
+        if not landmark_sources:
+            return list(lightweight_batches), False
+
+        rescue_batches: List[DetectionBatch] = []
+        hit_cameras: set[str] = set()
+        for camera_id, landmark_det in landmark_sources:
+            frame = frames_by_id.get(camera_id)
+            if frame is None:
+                logger.warning(
+                    "target roi rescue skipped missing frame camera=%s target=%s",
+                    camera_id,
+                    desired,
+                )
+                continue
+
+            logger.info(
+                "target roi rescue start camera=%s target=%s landmark=%s",
+                camera_id,
+                desired,
+                normalize_label(parsed.landmark or ""),
+            )
+            try:
+                t_rescue = time.perf_counter()
+                roi_batch = self._run_target_roi_rescue(frame, landmark_det, roi_config)
+                elapsed_ms = (time.perf_counter() - t_rescue) * 1000.0
+                timings.target_roi_rescue_ms += elapsed_ms
+                trace.target_roi_rescue_calls += 1
+            except Exception as exc:
+                logger.warning(
+                    "target roi rescue failed camera=%s target=%s reason=%s",
+                    camera_id,
+                    desired,
+                    exc,
+                    exc_info=True,
+                )
+                continue
+
+            try:
+                if roi_batch.camera_id != frame.camera_id:
+                    raise ResultBuildError(
+                        "target roi rescue batch camera_id does not match frame: "
+                        f"{roi_batch.camera_id!r} != {frame.camera_id!r}",
+                        which="camera_id",
+                    )
+                target_only = self._target_only_batch(roi_batch, desired)
+                logger.info(
+                    "target roi rescue detail camera=%s target=%s detections=%s latency_ms=%.1f",
+                    camera_id,
+                    desired,
+                    _detection_detail(target_only),
+                    elapsed_ms,
+                )
+                if target_only.detections:
+                    hit_cameras.add(camera_id)
+                    rescue_batches.append(roi_batch)
+                    logger.info(
+                        "target roi rescue hit camera=%s target=%s detections=%d latency_ms=%.1f",
+                        camera_id,
+                        desired,
+                        len(target_only.detections),
+                        elapsed_ms,
+                    )
+                else:
+                    logger.info(
+                        "target roi rescue miss camera=%s target=%s latency_ms=%.1f",
+                        camera_id,
+                        desired,
+                        elapsed_ms,
+                    )
+            except ResultBuildError as exc:
+                logger.warning(
+                    "target roi rescue failed camera=%s target=%s reason=%s",
+                    camera_id,
+                    desired,
+                    exc,
+                )
+
+        if not rescue_batches:
+            return list(lightweight_batches), False
+
+        merged = self._merge_target_rescue_into_batches(
+            lightweight_batches,
+            rescue_batches,
+            desired,
+        )
+        trace.target_roi_hit_camera_count = len(hit_cameras)
+        trace.used_target_roi_rescue = True
+        return merged, True
 
     @staticmethod
     def _frames_for_camera_ids(
@@ -960,6 +1218,52 @@ class Stage1RuntimePipeline:
                     "refreshed lightweight selected camera=%s",
                     camera_selection.camera_id,
                 )
+
+            if (
+                self._target_missing_from_batches(lightweight_batches, parsed.target)
+                and trace.target_camera_rescue_calls == 0
+            ):
+                desired = normalize_label(parsed.target)
+                roi_config = target_roi_rescue_preset(parsed.target)
+                if roi_config is None:
+                    logger.info(
+                        "target roi rescue config target=%s enabled=False",
+                        desired,
+                    )
+                else:
+                    logger.info(
+                        "target roi rescue config target=%s enabled=True",
+                        desired,
+                    )
+                    lightweight_batches, roi_hit = self._try_target_roi_camera_rescue(
+                        parsed,
+                        refreshed_frames,
+                        lightweight_batches,
+                        roi_config,
+                        trace,
+                        timings,
+                    )
+                    if roi_hit:
+                        t = time.perf_counter()
+                        camera_selection = TargetSelector.select_camera(
+                            parsed, lightweight_batches
+                        )
+                        timings.select_camera_ms += (
+                            time.perf_counter() - t
+                        ) * 1000.0
+                        if camera_selection is not None:
+                            logger.info(
+                                "target roi rescue selected camera=%s "
+                                "hit_cameras=%d latency_ms=%.1f",
+                                camera_selection.camera_id,
+                                trace.target_roi_hit_camera_count,
+                                timings.target_roi_rescue_ms,
+                            )
+                    elif (
+                        trace.target_roi_rescue_calls > 0
+                        or trace.target_roi_landmark_rescue_calls > 0
+                    ):
+                        logger.info("target roi fallback source=full_frame")
 
             if (
                 self._target_missing_from_batches(lightweight_batches, parsed.target)

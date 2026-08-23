@@ -59,6 +59,9 @@ def _pipeline(
     target_rescue: DetectionBatch | None = None,
     target_camera_rescue: Sequence[DetectionBatch] | None = None,
     landmark_rescue: DetectionBatch | None = None,
+    target_roi_rescue: DetectionBatch | None = None,
+    target_roi_rescue_by_bbox: dict[tuple[float, float, float, float], DetectionBatch]
+    | None = None,
     frames: Sequence[RGBFrame] | None = None,
     refreshed_frames: Sequence[RGBFrame] | None = None,
     refreshed_lightweight: Sequence[DetectionBatch] | None = None,
@@ -78,6 +81,7 @@ def _pipeline(
     mug_camera_rescue_frame_ids: List[List[int]] = []
     target_rescue_calls: List[str] = []
     target_camera_rescue_calls: List[List[str]] = []
+    target_roi_rescue_calls: List[tuple[str, tuple[float, float, float, float]]] = []
     landmark_rescue_calls: List[str] = []
 
     initial_frames = list(frames) if frames is not None else [
@@ -144,6 +148,20 @@ def _pipeline(
             return _batch(frame.camera_id, [])
         return landmark_rescue
 
+    def target_roi_rescue_vision(frame: RGBFrame, roi_bbox: Sequence[float]):
+        bbox = tuple(float(value) for value in roi_bbox)
+        target_roi_rescue_calls.append((frame.camera_id, bbox))
+        if target_roi_rescue_by_bbox is not None:
+            batch = target_roi_rescue_by_bbox.get(bbox)
+            if batch is not None:
+                if batch.camera_id != frame.camera_id:
+                    return _batch(frame.camera_id, [])
+                return batch
+        assert target_roi_rescue is not None
+        if target_roi_rescue.camera_id != frame.camera_id:
+            return _batch(frame.camera_id, [])
+        return target_roi_rescue
+
     camera_ids = sorted(
         {
             *(batch.camera_id for batch in lightweight),
@@ -178,6 +196,11 @@ def _pipeline(
         landmark_rescue_vision=(
             landmark_rescue_vision if landmark_rescue is not None else None
         ),
+        target_roi_rescue_vision=(
+            target_roi_rescue_vision
+            if target_roi_rescue is not None or target_roi_rescue_by_bbox is not None
+            else None
+        ),
     )
     pipeline._light_calls = light_calls  # type: ignore[attr-defined]
     pipeline._light_frame_ids = light_frame_ids  # type: ignore[attr-defined]
@@ -188,6 +211,7 @@ def _pipeline(
     pipeline._mug_camera_rescue_frame_ids = mug_camera_rescue_frame_ids  # type: ignore[attr-defined]
     pipeline._target_rescue_calls = target_rescue_calls  # type: ignore[attr-defined]
     pipeline._target_camera_rescue_calls = target_camera_rescue_calls  # type: ignore[attr-defined]
+    pipeline._target_roi_rescue_calls = target_roi_rescue_calls  # type: ignore[attr-defined]
     pipeline._landmark_rescue_calls = landmark_rescue_calls  # type: ignore[attr-defined]
     pipeline._initial_frames = initial_frames  # type: ignore[attr-defined]
     pipeline._refreshed_frames = second_frames  # type: ignore[attr-defined]
@@ -2282,6 +2306,851 @@ class TestGenericTargetRescue(unittest.TestCase):
         self.assertEqual(pipeline.last_trace.landmark_rescue_calls, 1)
         self.assertTrue(pipeline.last_trace.used_landmark_rescue)
         self.assertEqual(pipeline.last_trace.target_rescue_calls, 0)
+
+
+class TestTargetRoiCameraRescue(unittest.TestCase):
+    """Camera-stage landmark ROI target rescue (PR #25 wiring)."""
+
+    def test_r1_target_present_skips_roi_and_refresh_rescue(self):
+        command = "Find the sunblock beside the picnic table."
+        light = _batch(
+            CAM,
+            [
+                Detection(
+                    label="sunblock",
+                    confidence=0.9,
+                    bbox=(100.0, 100.0, 120.0, 130.0),
+                    camera_id=CAM,
+                    representative_pixel=(110.0, 115.0),
+                ),
+                Detection(
+                    label="picnic table",
+                    confidence=0.85,
+                    bbox=(300.0, 300.0, 500.0, 450.0),
+                    camera_id=CAM,
+                ),
+            ],
+        )
+        pipeline = _pipeline(
+            lightweight=[light],
+            precise=light,
+            target_roi_rescue=_batch(CAM, []),
+            target_camera_rescue=[_batch(CAM, [])],
+        )
+        result = pipeline.run(command, client=object())
+        self.assertEqual(result.target_type, "sunblock")
+        self.assertEqual(pipeline.last_trace.mug_fresh_frame_calls, 0)
+        self.assertEqual(pipeline.last_trace.target_roi_rescue_calls, 0)
+        self.assertEqual(pipeline._target_roi_rescue_calls, [])
+        self.assertEqual(pipeline.last_trace.target_camera_rescue_calls, 0)
+
+    def test_r2_sunblock_roi_hit_from_refreshed_landmark(self):
+        command = "Find the sunblock beside the picnic table."
+        landmark_bbox = (300.0, 300.0, 500.0, 450.0)
+        initial = [
+            _batch(
+                CAM,
+                [
+                    Detection(
+                        label="bench",
+                        confidence=0.7,
+                        bbox=(10.0, 10.0, 80.0, 80.0),
+                        camera_id=CAM,
+                    ),
+                ],
+            ),
+        ]
+        refreshed = [
+            _batch(
+                CAM,
+                [
+                    Detection(
+                        label="picnic table",
+                        confidence=0.42,
+                        bbox=landmark_bbox,
+                        camera_id=CAM,
+                    ),
+                ],
+            ),
+        ]
+        roi_hit = _batch(
+            CAM,
+            [
+                Detection(
+                    label="sunblock",
+                    confidence=0.27,
+                    bbox=(580.0, 375.0, 588.0, 389.0),
+                    camera_id=CAM,
+                    representative_pixel=(584.0, 382.0),
+                ),
+                Detection(
+                    label="bottle",
+                    confidence=0.15,
+                    bbox=(100.0, 100.0, 120.0, 130.0),
+                    camera_id=CAM,
+                ),
+            ],
+        )
+        precise = _batch(
+            CAM,
+            [
+                Detection(
+                    label="sunblock",
+                    confidence=0.27,
+                    bbox=(580.0, 375.0, 588.0, 389.0),
+                    camera_id=CAM,
+                    representative_pixel=(584.0, 382.0),
+                ),
+                Detection(
+                    label="picnic table",
+                    confidence=0.42,
+                    bbox=landmark_bbox,
+                    camera_id=CAM,
+                ),
+            ],
+        )
+        pipeline = _pipeline(
+            lightweight=initial,
+            refreshed_lightweight=refreshed,
+            precise=precise,
+            target_roi_rescue=roi_hit,
+            target_camera_rescue=[_batch(CAM, [])],
+        )
+        with self.assertLogs("agent.stage1_runtime", level="INFO") as cm:
+            result = pipeline.run(command, client=object())
+        self.assertEqual(result.camera_id, CAM)
+        self.assertEqual(result.target_type, "sunblock")
+        self.assertEqual(pipeline.last_trace.target_roi_rescue_calls, 1)
+        self.assertTrue(pipeline.last_trace.used_target_roi_rescue)
+        self.assertEqual(pipeline.last_trace.target_camera_rescue_calls, 0)
+        self.assertEqual(pipeline._target_camera_rescue_calls, [])
+        self.assertEqual(
+            pipeline._target_roi_rescue_calls,
+            [(CAM, landmark_bbox)],
+        )
+        self.assertTrue(
+            any("target roi rescue config target=sunblock enabled=True" in line for line in cm.output)
+        )
+
+    def test_r3_landmark_discovery_then_roi_hit(self):
+        command = "Find the sunblock beside the picnic table."
+        landmark_bbox = (300.0, 300.0, 500.0, 450.0)
+        initial = [_batch(CAM, [])]
+        refreshed = [_batch(CAM, [])]
+        landmark_rescue_batch = _batch(
+            CAM,
+            [
+                Detection(
+                    label="picnic table",
+                    confidence=0.19,
+                    bbox=landmark_bbox,
+                    camera_id=CAM,
+                ),
+            ],
+        )
+        roi_hit = _batch(
+            CAM,
+            [
+                Detection(
+                    label="sunblock",
+                    confidence=0.27,
+                    bbox=(580.0, 375.0, 588.0, 389.0),
+                    camera_id=CAM,
+                    representative_pixel=(584.0, 382.0),
+                ),
+            ],
+        )
+        precise = roi_hit
+        pipeline = _pipeline(
+            lightweight=initial,
+            refreshed_lightweight=refreshed,
+            precise=precise,
+            landmark_rescue=landmark_rescue_batch,
+            target_roi_rescue=roi_hit,
+            target_camera_rescue=[_batch(CAM, [])],
+        )
+        with self.assertLogs("agent.stage1_runtime", level="INFO") as cm:
+            result = pipeline.run(command, client=object())
+        self.assertEqual(result.target_type, "sunblock")
+        self.assertEqual(pipeline.last_trace.target_roi_landmark_rescue_calls, 1)
+        self.assertEqual(pipeline.last_trace.target_roi_rescue_calls, 1)
+        self.assertTrue(pipeline.last_trace.used_target_roi_rescue)
+        self.assertEqual(pipeline.last_trace.target_camera_rescue_calls, 0)
+        self.assertTrue(
+            any("target roi landmark discovery hit" in line for line in cm.output)
+        )
+
+    def test_r4_tumbler_skips_roi_and_uses_full_frame_rescue(self):
+        command = "Find the tumbler on the bench."
+        rig_1_a = "rig_1_a"
+        rig_3_b = "rig_3_b"
+        initial = [
+            _batch(
+                rig_1_a,
+                [
+                    Detection(
+                        label="bench",
+                        confidence=0.55,
+                        bbox=(10.0, 10.0, 80.0, 80.0),
+                        camera_id=rig_1_a,
+                    ),
+                ],
+            ),
+            _batch(
+                rig_3_b,
+                [
+                    Detection(
+                        label="bench",
+                        confidence=0.648,
+                        bbox=(10.0, 10.0, 80.0, 80.0),
+                        camera_id=rig_3_b,
+                    ),
+                ],
+            ),
+        ]
+        rescue = [
+            _batch(
+                rig_1_a,
+                [
+                    Detection(
+                        label="tumbler",
+                        confidence=0.42,
+                        bbox=(20.0, 20.0, 40.0, 40.0),
+                        camera_id=rig_1_a,
+                        representative_pixel=(30.0, 40.0),
+                    ),
+                ],
+            ),
+            _batch(rig_3_b, []),
+        ]
+        precise = _batch(
+            rig_1_a,
+            [
+                Detection(
+                    label="tumbler",
+                    confidence=0.45,
+                    bbox=(20.0, 20.0, 40.0, 40.0),
+                    camera_id=rig_1_a,
+                    representative_pixel=(30.0, 40.0),
+                ),
+                Detection(
+                    label="bench",
+                    confidence=0.55,
+                    bbox=(10.0, 10.0, 80.0, 80.0),
+                    camera_id=rig_1_a,
+                ),
+            ],
+        )
+        pipeline = _pipeline(
+            lightweight=initial,
+            refreshed_lightweight=initial,
+            precise=precise,
+            target_camera_rescue=rescue,
+            target_roi_rescue=_batch(rig_1_a, []),
+        )
+        with self.assertLogs("agent.stage1_runtime", level="INFO") as cm:
+            result = pipeline.run(command, client=object())
+        self.assertEqual(result.camera_id, rig_1_a)
+        self.assertEqual(pipeline.last_trace.target_roi_rescue_calls, 0)
+        self.assertEqual(pipeline._target_roi_rescue_calls, [])
+        self.assertEqual(pipeline.last_trace.target_camera_rescue_calls, 1)
+        self.assertTrue(
+            any("target roi rescue config target=tumbler enabled=False" in line for line in cm.output)
+        )
+
+    def test_r5_roi_miss_falls_back_to_full_frame_rescue(self):
+        command = "Find the sunblock beside the picnic table."
+        landmark_bbox = (300.0, 300.0, 500.0, 450.0)
+        initial = [_batch(CAM, [])]
+        refreshed = [
+            _batch(
+                CAM,
+                [
+                    Detection(
+                        label="picnic table",
+                        confidence=0.42,
+                        bbox=landmark_bbox,
+                        camera_id=CAM,
+                    ),
+                ],
+            ),
+        ]
+        full_frame = [
+            _batch(
+                CAM,
+                [
+                    Detection(
+                        label="sunblock",
+                        confidence=0.22,
+                        bbox=(580.0, 375.0, 588.0, 389.0),
+                        camera_id=CAM,
+                        representative_pixel=(584.0, 382.0),
+                    ),
+                ],
+            ),
+        ]
+        precise = _batch(
+            CAM,
+            [
+                Detection(
+                    label="sunblock",
+                    confidence=0.22,
+                    bbox=(580.0, 375.0, 588.0, 389.0),
+                    camera_id=CAM,
+                    representative_pixel=(584.0, 382.0),
+                ),
+                Detection(
+                    label="picnic table",
+                    confidence=0.42,
+                    bbox=landmark_bbox,
+                    camera_id=CAM,
+                ),
+            ],
+        )
+        pipeline = _pipeline(
+            lightweight=initial,
+            refreshed_lightweight=refreshed,
+            precise=precise,
+            target_roi_rescue=_batch(CAM, []),
+            target_camera_rescue=full_frame,
+        )
+        with self.assertLogs("agent.stage1_runtime", level="INFO") as cm:
+            result = pipeline.run(command, client=object())
+        self.assertEqual(result.target_type, "sunblock")
+        self.assertEqual(pipeline.last_trace.target_roi_rescue_calls, 1)
+        self.assertFalse(pipeline.last_trace.used_target_roi_rescue)
+        self.assertEqual(pipeline.last_trace.target_camera_rescue_calls, 1)
+        self.assertTrue(pipeline.last_trace.used_target_camera_rescue)
+        self.assertTrue(
+            any("target roi fallback source=full_frame" in line for line in cm.output)
+        )
+
+    def test_r6_roi_exception_falls_back_without_abort(self):
+        command = "Find the sunblock beside the picnic table."
+        landmark_bbox = (300.0, 300.0, 500.0, 450.0)
+        initial = [_batch(CAM, [])]
+        refreshed = [
+            _batch(
+                CAM,
+                [
+                    Detection(
+                        label="picnic table",
+                        confidence=0.42,
+                        bbox=landmark_bbox,
+                        camera_id=CAM,
+                    ),
+                ],
+            ),
+        ]
+        full_frame = [
+            _batch(
+                CAM,
+                [
+                    Detection(
+                        label="sunblock",
+                        confidence=0.22,
+                        bbox=(580.0, 375.0, 588.0, 389.0),
+                        camera_id=CAM,
+                        representative_pixel=(584.0, 382.0),
+                    ),
+                ],
+            ),
+        ]
+        precise = full_frame[0]
+
+        def exploding_roi(_frame, _bbox):
+            raise RuntimeError("roi inference failed")
+
+        pipeline = _pipeline(
+            lightweight=initial,
+            refreshed_lightweight=refreshed,
+            precise=precise,
+            target_camera_rescue=full_frame,
+        )
+        pipeline._target_roi_rescue_vision = exploding_roi  # type: ignore[method-assign]
+        result = pipeline.run(command, client=object())
+        self.assertEqual(result.target_type, "sunblock")
+        self.assertEqual(pipeline.last_trace.target_camera_rescue_calls, 1)
+
+    def test_r7_malformed_roi_batch_is_best_effort(self):
+        command = "Find the sunblock beside the picnic table."
+        landmark_bbox = (300.0, 300.0, 500.0, 450.0)
+        initial = [_batch(CAM, [])]
+        refreshed = [
+            _batch(
+                CAM,
+                [
+                    Detection(
+                        label="picnic table",
+                        confidence=0.42,
+                        bbox=landmark_bbox,
+                        camera_id=CAM,
+                    ),
+                ],
+            ),
+        ]
+        bad_roi = _batch(
+            "other_cam",
+            [
+                Detection(
+                    label="sunblock",
+                    confidence=0.27,
+                    bbox=(580.0, 375.0, 588.0, 389.0),
+                    camera_id="other_cam",
+                ),
+            ],
+        )
+        full_frame = [
+            _batch(
+                CAM,
+                [
+                    Detection(
+                        label="sunblock",
+                        confidence=0.22,
+                        bbox=(580.0, 375.0, 588.0, 389.0),
+                        camera_id=CAM,
+                        representative_pixel=(584.0, 382.0),
+                    ),
+                ],
+            ),
+        ]
+        precise = full_frame[0]
+        pipeline = _pipeline(
+            lightweight=initial,
+            refreshed_lightweight=refreshed,
+            precise=precise,
+            target_roi_rescue=bad_roi,
+            target_camera_rescue=full_frame,
+        )
+        result = pipeline.run(command, client=object())
+        self.assertEqual(result.target_type, "sunblock")
+        self.assertEqual(pipeline.last_trace.target_camera_rescue_calls, 1)
+
+    def test_r8_unrelated_roi_detection_not_merged(self):
+        command = "Find the sunblock beside the picnic table."
+        landmark_bbox = (300.0, 300.0, 500.0, 450.0)
+        initial = [_batch(CAM, [])]
+        refreshed = [
+            _batch(
+                CAM,
+                [
+                    Detection(
+                        label="picnic table",
+                        confidence=0.42,
+                        bbox=landmark_bbox,
+                        camera_id=CAM,
+                    ),
+                ],
+            ),
+        ]
+        roi_hit = _batch(
+            CAM,
+            [
+                Detection(
+                    label="sunblock",
+                    confidence=0.27,
+                    bbox=(580.0, 375.0, 588.0, 389.0),
+                    camera_id=CAM,
+                    representative_pixel=(584.0, 382.0),
+                ),
+                Detection(
+                    label="bottle",
+                    confidence=0.9,
+                    bbox=(100.0, 100.0, 120.0, 130.0),
+                    camera_id=CAM,
+                ),
+            ],
+        )
+        precise = _batch(
+            CAM,
+            [
+                Detection(
+                    label="sunblock",
+                    confidence=0.27,
+                    bbox=(580.0, 375.0, 588.0, 389.0),
+                    camera_id=CAM,
+                    representative_pixel=(584.0, 382.0),
+                ),
+                Detection(
+                    label="picnic table",
+                    confidence=0.42,
+                    bbox=landmark_bbox,
+                    camera_id=CAM,
+                ),
+            ],
+        )
+        pipeline = _pipeline(
+            lightweight=initial,
+            refreshed_lightweight=refreshed,
+            precise=precise,
+            target_roi_rescue=roi_hit,
+            target_camera_rescue=[_batch(CAM, [])],
+        )
+        result = pipeline.run(command, client=object())
+        self.assertEqual(result.target_type, "sunblock")
+        merged = pipeline.last_trace
+        self.assertIsNotNone(merged)
+        self.assertEqual(pipeline.last_trace.target_roi_hit_camera_count, 1)
+
+    def test_r9_multi_camera_selector_decides_final_camera(self):
+        command = "Find the sunblock beside the picnic table."
+        cam_a = "rig_1_a"
+        cam_b = "rig_3_b"
+        landmark_a = (300.0, 300.0, 500.0, 450.0)
+        landmark_b = (100.0, 100.0, 400.0, 400.0)
+        initial = [_batch(cam_a, []), _batch(cam_b, [])]
+        refreshed = [
+            _batch(
+                cam_a,
+                [
+                    Detection(
+                        label="picnic table",
+                        confidence=0.40,
+                        bbox=landmark_a,
+                        camera_id=cam_a,
+                    ),
+                ],
+            ),
+            _batch(
+                cam_b,
+                [
+                    Detection(
+                        label="picnic table",
+                        confidence=0.35,
+                        bbox=landmark_b,
+                        camera_id=cam_b,
+                    ),
+                ],
+            ),
+        ]
+        roi_by_bbox = {
+            landmark_a: _batch(
+                cam_a,
+                [
+                    Detection(
+                        label="sunblock",
+                        confidence=0.20,
+                        bbox=(580.0, 375.0, 588.0, 389.0),
+                        camera_id=cam_a,
+                        representative_pixel=(584.0, 382.0),
+                    ),
+                ],
+            ),
+            landmark_b: _batch(
+                cam_b,
+                [
+                    Detection(
+                        label="sunblock",
+                        confidence=0.80,
+                        bbox=(120.0, 120.0, 140.0, 150.0),
+                        camera_id=cam_b,
+                        representative_pixel=(130.0, 135.0),
+                    ),
+                ],
+            ),
+        }
+        precise = _batch(
+            cam_b,
+            [
+                Detection(
+                    label="sunblock",
+                    confidence=0.80,
+                    bbox=(120.0, 120.0, 140.0, 150.0),
+                    camera_id=cam_b,
+                    representative_pixel=(130.0, 135.0),
+                ),
+                Detection(
+                    label="picnic table",
+                    confidence=0.35,
+                    bbox=landmark_b,
+                    camera_id=cam_b,
+                ),
+            ],
+        )
+        pipeline = _pipeline(
+            lightweight=initial,
+            refreshed_lightweight=refreshed,
+            precise=precise,
+            target_roi_rescue_by_bbox=roi_by_bbox,
+            target_camera_rescue=[_batch(cam_a, []), _batch(cam_b, [])],
+            frames=[_frame(cam_a), _frame(cam_b)],
+            refreshed_frames=[_frame(cam_a, tag=b"\x02"), _frame(cam_b, tag=b"\x02")],
+        )
+        result = pipeline.run(command, client=object())
+        self.assertEqual(result.camera_id, cam_b)
+        self.assertEqual(pipeline.last_trace.target_roi_hit_camera_count, 2)
+        self.assertEqual(len(pipeline._target_roi_rescue_calls), 2)
+        self.assertEqual(pipeline.last_trace.target_camera_rescue_calls, 0)
+
+    def test_r10_mug_regression_keeps_existing_rescue(self):
+        command = "Find the mug on the picnic table."
+        light = _batch(
+            CAM,
+            [
+                Detection(
+                    label="bench",
+                    confidence=0.7,
+                    bbox=(10.0, 10.0, 80.0, 80.0),
+                    camera_id=CAM,
+                ),
+            ],
+        )
+        refreshed = [
+            _batch(
+                CAM,
+                [
+                    Detection(
+                        label="picnic table",
+                        confidence=0.42,
+                        bbox=(300.0, 300.0, 500.0, 450.0),
+                        camera_id=CAM,
+                    ),
+                ],
+            ),
+        ]
+        mug_rescue = _batch(
+            CAM,
+            [
+                Detection(
+                    label="mug",
+                    confidence=0.55,
+                    bbox=(100.0, 100.0, 200.0, 200.0),
+                    camera_id=CAM,
+                    representative_pixel=(150.0, 200.0),
+                ),
+            ],
+        )
+        precise = _batch(
+            CAM,
+            [
+                Detection(
+                    label="mug",
+                    confidence=0.55,
+                    bbox=(100.0, 100.0, 200.0, 200.0),
+                    camera_id=CAM,
+                    representative_pixel=(150.0, 200.0),
+                ),
+                Detection(
+                    label="picnic table",
+                    confidence=0.42,
+                    bbox=(300.0, 300.0, 500.0, 450.0),
+                    camera_id=CAM,
+                ),
+            ],
+        )
+        pipeline = _pipeline(
+            lightweight=[light],
+            refreshed_lightweight=refreshed,
+            precise=precise,
+            target_camera_rescue=[mug_rescue],
+            target_roi_rescue=_batch(CAM, []),
+        )
+        result = pipeline.run(command, client=object())
+        self.assertEqual(result.target_type, "mug")
+        self.assertEqual(pipeline.last_trace.target_roi_rescue_calls, 0)
+        self.assertEqual(pipeline.last_trace.target_camera_rescue_calls, 1)
+
+    def test_r11_lf01_mug_with_landmark_rescue_regression(self):
+        command = "Find the mug on the picnic table."
+        light = _batch(
+            CAM,
+            [
+                Detection(
+                    label="red mug",
+                    confidence=0.91,
+                    bbox=(100.0, 100.0, 200.0, 200.0),
+                    camera_id=CAM,
+                    representative_pixel=(150.0, 200.0),
+                ),
+                Detection(
+                    label="picnic table",
+                    confidence=0.88,
+                    bbox=(300.0, 300.0, 500.0, 450.0),
+                    camera_id=CAM,
+                ),
+            ],
+        )
+        precise = _batch(
+            CAM,
+            [
+                Detection(
+                    label="mug",
+                    confidence=0.91,
+                    bbox=(100.0, 100.0, 200.0, 200.0),
+                    camera_id=CAM,
+                    representative_pixel=(150.0, 200.0),
+                ),
+            ],
+        )
+        pipeline = _pipeline(
+            lightweight=[light],
+            precise=precise,
+            target_roi_rescue=_batch(CAM, []),
+        )
+        result = pipeline.run(command, client=object())
+        self.assertEqual(result.target_type, "mug")
+        self.assertEqual(pipeline.last_trace.mug_fresh_frame_calls, 0)
+        self.assertEqual(pipeline.last_trace.target_roi_rescue_calls, 0)
+        self.assertEqual(pipeline.last_trace.target_camera_rescue_calls, 0)
+
+    def test_r12_lf04_representative_mock_flow(self):
+        command = "Find the sunblock beside the picnic table."
+        rig_1_a = CAM
+        landmark_bbox = (300.0, 300.0, 500.0, 450.0)
+        initial = [_batch(rig_1_a, [])]
+        refreshed = [_batch(rig_1_a, [])]
+        landmark_rescue_batch = _batch(
+            rig_1_a,
+            [
+                Detection(
+                    label="picnic table",
+                    confidence=0.19,
+                    bbox=landmark_bbox,
+                    camera_id=rig_1_a,
+                ),
+            ],
+        )
+        roi_hit = _batch(
+            rig_1_a,
+            [
+                Detection(
+                    label="sunblock",
+                    confidence=0.27,
+                    bbox=(580.0, 375.0, 588.0, 389.0),
+                    camera_id=rig_1_a,
+                    representative_pixel=(584.0, 382.0),
+                ),
+            ],
+        )
+        precise = _batch(
+            rig_1_a,
+            [
+                Detection(
+                    label="sunblock",
+                    confidence=0.27,
+                    bbox=(580.0, 375.0, 588.0, 389.0),
+                    camera_id=rig_1_a,
+                    representative_pixel=(584.0, 382.0),
+                ),
+                Detection(
+                    label="picnic table",
+                    confidence=0.19,
+                    bbox=landmark_bbox,
+                    camera_id=rig_1_a,
+                ),
+            ],
+        )
+        pipeline = _pipeline(
+            lightweight=initial,
+            refreshed_lightweight=refreshed,
+            precise=precise,
+            landmark_rescue=landmark_rescue_batch,
+            target_roi_rescue=roi_hit,
+            target_camera_rescue=[_batch(rig_1_a, [])],
+        )
+        result = pipeline.run(command, client=object())
+        self.assertEqual(result.camera_id, rig_1_a)
+        self.assertEqual(result.target_type, "sunblock")
+        self.assertEqual(result.landmark, "picnic_table")
+        self.assertTrue(pipeline.last_trace.used_target_roi_rescue)
+        self.assertEqual(pipeline.last_trace.target_camera_rescue_calls, 0)
+        self.assertIsNotNone(result.target_coord)
+
+    def test_r13_trace_counts_for_hit_and_miss(self):
+        command = "Find the sunblock beside the picnic table."
+        landmark_bbox = (300.0, 300.0, 500.0, 450.0)
+        refreshed = [
+            _batch(
+                CAM,
+                [
+                    Detection(
+                        label="picnic table",
+                        confidence=0.42,
+                        bbox=landmark_bbox,
+                        camera_id=CAM,
+                    ),
+                ],
+            ),
+        ]
+        hit_pipeline = _pipeline(
+            lightweight=[_batch(CAM, [])],
+            refreshed_lightweight=refreshed,
+            precise=_batch(
+                CAM,
+                [
+                    Detection(
+                        label="sunblock",
+                        confidence=0.27,
+                        bbox=(580.0, 375.0, 588.0, 389.0),
+                        camera_id=CAM,
+                        representative_pixel=(584.0, 382.0),
+                    ),
+                    Detection(
+                        label="picnic table",
+                        confidence=0.42,
+                        bbox=landmark_bbox,
+                        camera_id=CAM,
+                    ),
+                ],
+            ),
+            target_roi_rescue=_batch(
+                CAM,
+                [
+                    Detection(
+                        label="sunblock",
+                        confidence=0.27,
+                        bbox=(580.0, 375.0, 588.0, 389.0),
+                        camera_id=CAM,
+                        representative_pixel=(584.0, 382.0),
+                    ),
+                ],
+            ),
+            target_camera_rescue=[_batch(CAM, [])],
+        )
+        hit_pipeline.run(command, client=object())
+        self.assertEqual(hit_pipeline.last_trace.target_roi_rescue_calls, 1)
+        self.assertEqual(hit_pipeline.last_trace.target_camera_rescue_calls, 0)
+
+        miss_pipeline = _pipeline(
+            lightweight=[_batch(CAM, [])],
+            refreshed_lightweight=refreshed,
+            precise=_batch(
+                CAM,
+                [
+                    Detection(
+                        label="sunblock",
+                        confidence=0.22,
+                        bbox=(580.0, 375.0, 588.0, 389.0),
+                        camera_id=CAM,
+                        representative_pixel=(584.0, 382.0),
+                    ),
+                    Detection(
+                        label="picnic table",
+                        confidence=0.42,
+                        bbox=landmark_bbox,
+                        camera_id=CAM,
+                    ),
+                ],
+            ),
+            target_roi_rescue=_batch(CAM, []),
+            target_camera_rescue=[
+                _batch(
+                    CAM,
+                    [
+                        Detection(
+                            label="sunblock",
+                            confidence=0.22,
+                            bbox=(580.0, 375.0, 588.0, 389.0),
+                            camera_id=CAM,
+                            representative_pixel=(584.0, 382.0),
+                        ),
+                    ],
+                )
+            ],
+        )
+        miss_pipeline.run(command, client=object())
+        self.assertEqual(miss_pipeline.last_trace.target_roi_rescue_calls, 1)
+        self.assertEqual(miss_pipeline.last_trace.target_camera_rescue_calls, 1)
 
 
 if __name__ == "__main__":
