@@ -21,6 +21,7 @@ from agent.vision_detector import (
     VisionDetection,
     VisionDetectionBatch,
     YOLOEVisionDetector,
+    landmark_rescue_preset,
 )
 from agent.vision_detector.detector import _require_offline_clip_dependency
 
@@ -346,6 +347,17 @@ class YOLOEVisionDetectorTests(unittest.TestCase):
              DEFAULT_LIGHTWEIGHT_PRESET.confidence),
             (416, 0.10),
         )
+
+    def test_landmark_rescue_preset_normalizes_landmark_prompt(self):
+        preset = landmark_rescue_preset("picnic_table")
+        self.assertEqual(preset.prompts, ("picnic table",))
+        self.assertEqual(preset.image_size, 1280)
+        self.assertEqual(preset.confidence, 0.15)
+        self.assertEqual(preset.name, "landmark-rescue-picnic-table")
+
+        bench = landmark_rescue_preset("bench")
+        self.assertEqual(bench.prompts, ("bench",))
+        self.assertEqual(bench.name, "landmark-rescue-bench")
 
     def test_visual_prompt_alias_preserves_canonical_common_label(self):
         model = FakeModel(
