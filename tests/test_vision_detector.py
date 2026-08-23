@@ -67,12 +67,19 @@ class FakeModel:
         self.results = list(result) if isinstance(result, (list, tuple)) else [result]
         self.prompts = None
         self.prompt_history = []
+        self.embedding_history = []
+        self.class_embedding_history = []
         self.predict_arguments = None
         self.predict_history = []
 
-    def set_classes(self, prompts):
+    def get_text_pe(self, prompts):
+        self.embedding_history.append(prompts)
+        return ("embedding", tuple(prompts))
+
+    def set_classes(self, prompts, embeddings=None):
         self.prompts = prompts
         self.prompt_history.append(prompts)
+        self.class_embedding_history.append(embeddings)
 
     def predict(self, **kwargs):
         self.predict_arguments = kwargs
@@ -308,6 +315,49 @@ class YOLOEVisionDetectorTests(unittest.TestCase):
             [(call["conf"], call["imgsz"]) for call in model.predict_history],
             [(0.05, 320), (0.25, 960)],
         )
+
+    def test_prompt_embeddings_are_cached_across_preset_switches(self):
+        model = FakeModel([FakeResult(), FakeResult(), FakeResult(), FakeResult()])
+        detector = YOLOEVisionDetector(model=model)
+        first = InferencePreset("first", ("picnic table",), 0.15, 1280)
+        second = InferencePreset(
+            "second",
+            ("white sunscreen bottle",),
+            0.10,
+            1600,
+        )
+
+        with tempfile.TemporaryDirectory() as folder:
+            image = self._image_file(folder)
+            detector.detect_local_with_preset(image, first)
+            detector.detect_local_with_preset(image, second)
+            detector.detect_local_with_preset(image, first)
+
+            cached_timing = detector.last_timing
+            detector.detect_local_with_preset(image, first)
+            unchanged_timing = detector.last_timing
+
+        self.assertEqual(
+            model.embedding_history,
+            [["picnic table"], ["white sunscreen bottle"]],
+        )
+        self.assertEqual(
+            model.prompt_history,
+            [
+                ["picnic table"],
+                ["white sunscreen bottle"],
+                ["picnic table"],
+            ],
+        )
+        self.assertTrue(all(model.class_embedding_history))
+        self.assertTrue(cached_timing.prompt_changed)
+        self.assertTrue(cached_timing.embedding_cache_hit)
+        self.assertEqual(cached_timing.embedding_ms, 0.0)
+        self.assertGreaterEqual(cached_timing.set_classes_ms, 0.0)
+        self.assertGreaterEqual(cached_timing.predict_ms, 0.0)
+        self.assertFalse(unchanged_timing.prompt_changed)
+        self.assertIsNone(unchanged_timing.embedding_cache_hit)
+        self.assertEqual(unchanged_timing.set_classes_ms, 0.0)
 
     def test_mug_rescue_uses_explicit_preset_and_common_contract(self):
         model = FakeModel(
