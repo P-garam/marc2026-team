@@ -98,6 +98,8 @@ class Stage1RunTrace:
     target_roi_hit_camera_count: int = 0
     target_rescue_calls: int = 0
     used_target_rescue: bool = False
+    used_preserved_camera_target: bool = False
+    preserved_camera_target_count: int = 0
     landmark_rescue_calls: int = 0
     used_landmark_rescue: bool = False
     timings: Stage1Timings = field(default_factory=Stage1Timings)
@@ -676,6 +678,15 @@ class Stage1RuntimePipeline:
             normalize_label(det.label) == desired_landmark for det in batch.detections
         )
 
+    @staticmethod
+    def _batch_has_canonical_target(
+        batch: DetectionBatch,
+        desired_target: str,
+    ) -> bool:
+        return any(
+            normalize_label(det.label) == desired_target for det in batch.detections
+        )
+
     @classmethod
     def _append_landmark_only_from_batch(
         cls,
@@ -772,6 +783,83 @@ class Stage1RuntimePipeline:
             logger.info(
                 "landmark fallback source=lightweight camera_id=%s landmark=%s "
                 "detections_added=%d",
+                precise_batch.camera_id,
+                desired,
+                added,
+            )
+        return combined, added
+
+    @classmethod
+    def _append_selected_camera_target(
+        cls,
+        precise_batch: DetectionBatch,
+        camera_selection: CameraSelection,
+        parsed: ParsedCommand,
+    ) -> tuple[DetectionBatch, int]:
+        """Append target-only evidence from CameraSelection's batch if missing.
+
+        Uses ``camera_selection.detection_batch`` — the exact batch
+        ``select_camera`` scored (including ROI-merged targets).
+        Returns ``(batch, detections_added)``.
+        """
+        if not parsed.target:
+            return precise_batch, 0
+        desired = normalize_label(parsed.target)
+        if not desired:
+            return precise_batch, 0
+        if cls._batch_has_canonical_target(precise_batch, desired):
+            logger.info(
+                "target preservation skipped reason=precise_target_present "
+                "camera=%s target=%s",
+                precise_batch.camera_id,
+                desired,
+            )
+            return precise_batch, 0
+
+        source_batch = camera_selection.detection_batch
+        if source_batch.camera_id != camera_selection.camera_id:
+            logger.info(
+                "target preservation skipped reason=camera_mismatch "
+                "batch=%s selection=%s target=%s",
+                source_batch.camera_id,
+                camera_selection.camera_id,
+                desired,
+            )
+            return precise_batch, 0
+        if source_batch.camera_id != precise_batch.camera_id:
+            logger.info(
+                "target preservation skipped reason=camera_mismatch "
+                "source=%s precise=%s target=%s",
+                source_batch.camera_id,
+                precise_batch.camera_id,
+                desired,
+            )
+            return precise_batch, 0
+        if not cls._batch_has_canonical_target(source_batch, desired):
+            return precise_batch, 0
+
+        logger.info(
+            "target preservation source=camera_selection camera=%s target=%s",
+            camera_selection.camera_id,
+            desired,
+        )
+        try:
+            combined, added = cls._append_target_only_from_batch(
+                precise_batch, source_batch, desired
+            )
+        except ResultBuildError as exc:
+            logger.info(
+                "target preservation skipped reason=incompatible_batch "
+                "camera=%s target=%s detail=%s",
+                precise_batch.camera_id,
+                desired,
+                exc,
+            )
+            return precise_batch, 0
+
+        if added:
+            logger.info(
+                "target preservation applied camera=%s target=%s detections=%d",
                 precise_batch.camera_id,
                 desired,
                 added,
@@ -1403,7 +1491,24 @@ class Stage1RuntimePipeline:
         selected = TargetSelector.select_target(parsed, precise_batch)
         timings.select_target_ms = (time.perf_counter() - t) * 1000.0
 
+        target_preservation_added = 0
         target_rescue_added = 0
+        if selected is None and trace.used_target_roi_rescue:
+            precise_batch, target_preservation_added = (
+                self._append_selected_camera_target(
+                    precise_batch,
+                    camera_selection,
+                    parsed,
+                )
+            )
+            if target_preservation_added:
+                trace.precise_detection_count = len(precise_batch.detections)
+                trace.used_preserved_camera_target = True
+                trace.preserved_camera_target_count = target_preservation_added
+                t = time.perf_counter()
+                selected = TargetSelector.select_target(parsed, precise_batch)
+                timings.select_target_ms += (time.perf_counter() - t) * 1000.0
+
         if selected is None:
             precise_batch, target_rescue_added = self._try_targeted_target_rescue(
                 precise_batch,

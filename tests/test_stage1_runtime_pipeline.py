@@ -3153,5 +3153,532 @@ class TestTargetRoiCameraRescue(unittest.TestCase):
         self.assertEqual(miss_pipeline.last_trace.target_camera_rescue_calls, 1)
 
 
+class TestStage1CameraTargetPreservation(unittest.TestCase):
+    """Preserve CameraSelection target evidence when Precise lost the target."""
+
+    def test_p1_precise_target_present_skips_preservation(self):
+        from agent.target_selector.selector import CameraSelection
+
+        command = "Find the sunblock beside the picnic table."
+        desired_bbox = (580.0, 375.0, 588.0, 389.0)
+        light = _batch(
+            CAM,
+            [
+                Detection(
+                    label="sunblock",
+                    confidence=0.27,
+                    bbox=desired_bbox,
+                    camera_id=CAM,
+                    representative_pixel=(584.0, 382.0),
+                ),
+                Detection(
+                    label="picnic table",
+                    confidence=0.42,
+                    bbox=(300.0, 300.0, 500.0, 450.0),
+                    camera_id=CAM,
+                ),
+            ],
+        )
+        precise = _batch(
+            CAM,
+            [
+                Detection(
+                    label="sunblock",
+                    confidence=0.31,
+                    bbox=desired_bbox,
+                    camera_id=CAM,
+                    representative_pixel=(584.0, 382.0),
+                ),
+                Detection(
+                    label="picnic table",
+                    confidence=0.4,
+                    bbox=(300.0, 300.0, 500.0, 450.0),
+                    camera_id=CAM,
+                ),
+            ],
+        )
+        pipeline = _pipeline(lightweight=[light], precise=precise)
+        with self.assertLogs("agent.stage1_runtime", level="INFO") as cm:
+            result = pipeline.run(command, client=object())
+        self.assertEqual(result.target_type, "sunblock")
+        self.assertFalse(pipeline.last_trace.used_preserved_camera_target)
+        self.assertEqual(pipeline.last_trace.preserved_camera_target_count, 0)
+        self.assertFalse(
+            any("target preservation applied" in line for line in cm.output)
+        )
+
+    def test_p2_preservation_merges_camera_selection_target(self):
+        from agent.target_selector.selector import CameraSelection
+
+        precise = _batch(CAM, [])
+        source = _batch(
+            CAM,
+            [
+                Detection(
+                    label="sunblock",
+                    confidence=0.135,
+                    bbox=(580.0, 375.0, 588.0, 389.0),
+                    camera_id=CAM,
+                    representative_pixel=(584.0, 382.0),
+                ),
+                Detection(
+                    label="picnic table",
+                    confidence=0.42,
+                    bbox=(300.0, 300.0, 500.0, 450.0),
+                    camera_id=CAM,
+                ),
+            ],
+        )
+        selection = CameraSelection(
+            camera_id=CAM,
+            score=1.0,
+            reason="test",
+            detection_batch=source,
+        )
+        parsed = ParsedCommand(
+            raw_command="Find the sunblock beside the picnic table.",
+            target="sunblock",
+            landmark="picnic_table",
+            relation="beside",
+        )
+        out, added = Stage1RuntimePipeline._append_selected_camera_target(
+            precise, selection, parsed
+        )
+        self.assertEqual(added, 1)
+        labels = [normalize_label(d.label) for d in out.detections]
+        self.assertEqual(labels, ["sunblock"])
+
+    def test_p3_target_only_not_full_batch_merge(self):
+        from agent.target_selector.selector import CameraSelection
+
+        precise = _batch(CAM, [])
+        source = _batch(
+            CAM,
+            [
+                Detection(
+                    label="sunblock",
+                    confidence=0.135,
+                    bbox=(580.0, 375.0, 588.0, 389.0),
+                    camera_id=CAM,
+                    representative_pixel=(584.0, 382.0),
+                ),
+                Detection(
+                    label="bottle",
+                    confidence=0.15,
+                    bbox=(100.0, 100.0, 120.0, 130.0),
+                    camera_id=CAM,
+                ),
+                Detection(
+                    label="person",
+                    confidence=0.99,
+                    bbox=(10.0, 10.0, 40.0, 80.0),
+                    camera_id=CAM,
+                ),
+            ],
+        )
+        selection = CameraSelection(
+            camera_id=CAM,
+            score=1.0,
+            reason="test",
+            detection_batch=source,
+        )
+        parsed = ParsedCommand(
+            raw_command="Find the sunblock beside the picnic table.",
+            target="sunblock",
+            landmark="picnic_table",
+            relation="beside",
+        )
+        out, added = Stage1RuntimePipeline._append_selected_camera_target(
+            precise, selection, parsed
+        )
+        self.assertEqual(added, 1)
+        labels = [normalize_label(d.label) for d in out.detections]
+        self.assertEqual(labels, ["sunblock"])
+
+    def test_p4_camera_mismatch_skips_preservation(self):
+        from agent.target_selector.selector import CameraSelection
+
+        precise = _batch(CAM, [])
+        source = _batch(
+            "rig_other",
+            [
+                Detection(
+                    label="sunblock",
+                    confidence=0.135,
+                    bbox=(580.0, 375.0, 588.0, 389.0),
+                    camera_id="rig_other",
+                    representative_pixel=(584.0, 382.0),
+                ),
+            ],
+        )
+        selection = CameraSelection(
+            camera_id=CAM,
+            score=1.0,
+            reason="test",
+            detection_batch=source,
+        )
+        parsed = ParsedCommand(
+            raw_command="Find the sunblock beside the picnic table.",
+            target="sunblock",
+            landmark="picnic_table",
+            relation="beside",
+        )
+        with self.assertLogs("agent.stage1_runtime", level="INFO") as cm:
+            out, added = Stage1RuntimePipeline._append_selected_camera_target(
+                precise, selection, parsed
+            )
+        self.assertEqual(added, 0)
+        self.assertIs(out, precise)
+        self.assertTrue(
+            any(
+                "target preservation skipped reason=camera_mismatch" in line
+                for line in cm.output
+            )
+        )
+
+    def test_p5_image_size_mismatch_skips_preservation(self):
+        from agent.target_selector.selector import CameraSelection
+
+        precise = DetectionBatch(
+            camera_id=CAM,
+            image_width=1280,
+            image_height=720,
+            detections=(),
+        )
+        source = DetectionBatch(
+            camera_id=CAM,
+            image_width=640,
+            image_height=480,
+            detections=(
+                Detection(
+                    label="sunblock",
+                    confidence=0.135,
+                    bbox=(580.0, 375.0, 588.0, 389.0),
+                    camera_id=CAM,
+                    representative_pixel=(584.0, 382.0),
+                ),
+            ),
+        )
+        selection = CameraSelection(
+            camera_id=CAM,
+            score=1.0,
+            reason="test",
+            detection_batch=source,
+        )
+        parsed = ParsedCommand(
+            raw_command="Find the sunblock beside the picnic table.",
+            target="sunblock",
+            landmark="picnic_table",
+            relation="beside",
+        )
+        with self.assertLogs("agent.stage1_runtime", level="INFO") as cm:
+            out, added = Stage1RuntimePipeline._append_selected_camera_target(
+                precise, selection, parsed
+            )
+        self.assertEqual(added, 0)
+        self.assertTrue(
+            any(
+                "target preservation skipped reason=incompatible_batch" in line
+                for line in cm.output
+            )
+        )
+
+    def test_p6_preservation_success_skips_target_rescue(self):
+        command = "Find the sunblock beside the picnic table."
+        landmark_bbox = (300.0, 300.0, 500.0, 450.0)
+        initial = [_batch(CAM, [])]
+        refreshed = [
+            _batch(
+                CAM,
+                [
+                    Detection(
+                        label="picnic table",
+                        confidence=0.42,
+                        bbox=landmark_bbox,
+                        camera_id=CAM,
+                    ),
+                ],
+            ),
+        ]
+        roi_hit = _batch(
+            CAM,
+            [
+                Detection(
+                    label="sunblock",
+                    confidence=0.135,
+                    bbox=(580.0, 375.0, 588.0, 389.0),
+                    camera_id=CAM,
+                    representative_pixel=(584.0, 382.0),
+                ),
+            ],
+        )
+        precise = _batch(
+            CAM,
+            [
+                Detection(
+                    label="picnic table",
+                    confidence=0.4,
+                    bbox=landmark_bbox,
+                    camera_id=CAM,
+                ),
+            ],
+        )
+        pipeline = _pipeline(
+            lightweight=initial,
+            refreshed_lightweight=refreshed,
+            precise=precise,
+            target_roi_rescue=roi_hit,
+            target_rescue=_batch(CAM, []),
+            target_camera_rescue=[_batch(CAM, [])],
+        )
+        with self.assertLogs("agent.stage1_runtime", level="INFO") as cm:
+            result = pipeline.run(command, client=object())
+        self.assertEqual(result.target_type, "sunblock")
+        self.assertTrue(pipeline.last_trace.used_preserved_camera_target)
+        self.assertEqual(pipeline.last_trace.preserved_camera_target_count, 1)
+        self.assertEqual(pipeline.last_trace.target_rescue_calls, 0)
+        self.assertFalse(pipeline.last_trace.used_target_rescue)
+        self.assertEqual(pipeline._target_rescue_calls, [])
+        self.assertTrue(
+            any("target preservation applied" in line for line in cm.output)
+        )
+
+    def test_p7_no_source_target_uses_existing_target_rescue(self):
+        command = "Find the sunblock beside the picnic table."
+        landmark_bbox = (300.0, 300.0, 500.0, 450.0)
+        light = _batch(
+            CAM,
+            [
+                Detection(
+                    label="picnic table",
+                    confidence=0.42,
+                    bbox=landmark_bbox,
+                    camera_id=CAM,
+                ),
+            ],
+        )
+        precise = _batch(
+            CAM,
+            [
+                Detection(
+                    label="picnic table",
+                    confidence=0.4,
+                    bbox=landmark_bbox,
+                    camera_id=CAM,
+                ),
+            ],
+        )
+        rescue = _batch(
+            CAM,
+            [
+                Detection(
+                    label="sunblock",
+                    confidence=0.25,
+                    bbox=(580.0, 375.0, 588.0, 389.0),
+                    camera_id=CAM,
+                    representative_pixel=(584.0, 382.0),
+                ),
+            ],
+        )
+        pipeline = _pipeline(
+            lightweight=[light],
+            precise=precise,
+            target_rescue=rescue,
+            target_camera_rescue=[_batch(CAM, [])],
+            target_roi_rescue=_batch(CAM, []),
+        )
+        result = pipeline.run(command, client=object())
+        self.assertEqual(result.target_type, "sunblock")
+        self.assertFalse(pipeline.last_trace.used_preserved_camera_target)
+        self.assertEqual(pipeline.last_trace.target_rescue_calls, 1)
+        self.assertTrue(pipeline.last_trace.used_target_rescue)
+
+    def test_p8_lf04_roi_hit_precise_miss_preservation_success(self):
+        command = "Find the sunblock beside the picnic table."
+        rig_1_a = "rig_1_a"
+        landmark_bbox = (300.0, 300.0, 500.0, 450.0)
+        initial = [_batch(rig_1_a, [])]
+        refreshed = [
+            _batch(
+                rig_1_a,
+                [
+                    Detection(
+                        label="picnic table",
+                        confidence=0.42,
+                        bbox=landmark_bbox,
+                        camera_id=rig_1_a,
+                    ),
+                ],
+            ),
+        ]
+        roi_hit = _batch(
+            rig_1_a,
+            [
+                Detection(
+                    label="sunblock",
+                    confidence=0.135,
+                    bbox=(580.0, 375.0, 588.0, 389.0),
+                    camera_id=rig_1_a,
+                    representative_pixel=(584.0, 382.0),
+                ),
+            ],
+        )
+        precise = _batch(
+            rig_1_a,
+            [
+                Detection(
+                    label="picnic table",
+                    confidence=0.38,
+                    bbox=landmark_bbox,
+                    camera_id=rig_1_a,
+                ),
+            ],
+        )
+        pipeline = _pipeline(
+            lightweight=initial,
+            refreshed_lightweight=refreshed,
+            precise=precise,
+            target_roi_rescue=roi_hit,
+            target_rescue=_batch(rig_1_a, []),
+            target_camera_rescue=[_batch(rig_1_a, [])],
+            frames=[_frame(rig_1_a, tag=b"\x01")],
+            refreshed_frames=[_frame(rig_1_a, tag=b"\x02")],
+        )
+        with self.assertLogs("agent.stage1_runtime", level="INFO") as cm:
+            result = pipeline.run(command, client=object())
+        self.assertEqual(result.camera_id, rig_1_a)
+        self.assertEqual(result.target_type, "sunblock")
+        self.assertTrue(pipeline.last_trace.used_target_roi_rescue)
+        self.assertTrue(pipeline.last_trace.used_preserved_camera_target)
+        self.assertEqual(pipeline.last_trace.target_rescue_calls, 0)
+        self.assertIsNotNone(result.target_coord)
+        self.assertIsNotNone(result.anchor_coord)
+        self.assertTrue(
+            any("target preservation applied" in line for line in cm.output)
+        )
+
+    def test_p9_lf01_mug_path_unchanged(self):
+        command = "Find the mug on the picnic table."
+        light = _batch(
+            CAM,
+            [
+                Detection(
+                    label="red mug",
+                    confidence=0.91,
+                    bbox=(100.0, 100.0, 200.0, 200.0),
+                    camera_id=CAM,
+                    representative_pixel=(150.0, 200.0),
+                ),
+                Detection(
+                    label="picnic table",
+                    confidence=0.88,
+                    bbox=(300.0, 300.0, 500.0, 450.0),
+                    camera_id=CAM,
+                ),
+            ],
+        )
+        precise = _batch(
+            CAM,
+            [
+                Detection(
+                    label="red mug",
+                    confidence=0.95,
+                    bbox=(100.0, 100.0, 200.0, 200.0),
+                    camera_id=CAM,
+                    representative_pixel=(150.0, 200.0),
+                ),
+                Detection(
+                    label="picnic table",
+                    confidence=0.9,
+                    bbox=(300.0, 300.0, 500.0, 450.0),
+                    camera_id=CAM,
+                ),
+            ],
+        )
+        pipeline = _pipeline(lightweight=[light], precise=precise)
+        result = pipeline.run(command, client=object(), round=1, total_rounds=3)
+        self.assertEqual(result.target_type, "mug")
+        self.assertEqual(pipeline.last_trace.selected_target_label, "red mug")
+        self.assertFalse(pipeline.last_trace.used_preserved_camera_target)
+        self.assertEqual(pipeline.last_trace.target_rescue_calls, 0)
+
+    def test_p10_lf02_tumbler_path_unchanged(self):
+        command = "Find the tumbler on the bench."
+        rig_1_a = "rig_1_a"
+        rig_3_b = "rig_3_b"
+        initial = [
+            _batch(
+                rig_1_a,
+                [
+                    Detection(
+                        label="bench",
+                        confidence=0.55,
+                        bbox=(10.0, 10.0, 80.0, 80.0),
+                        camera_id=rig_1_a,
+                    ),
+                ],
+            ),
+            _batch(
+                rig_3_b,
+                [
+                    Detection(
+                        label="bench",
+                        confidence=0.648,
+                        bbox=(10.0, 10.0, 80.0, 80.0),
+                        camera_id=rig_3_b,
+                    ),
+                ],
+            ),
+        ]
+        rescue = [
+            _batch(
+                rig_1_a,
+                [
+                    Detection(
+                        label="tumbler",
+                        confidence=0.42,
+                        bbox=(20.0, 20.0, 40.0, 40.0),
+                        camera_id=rig_1_a,
+                        representative_pixel=(30.0, 40.0),
+                    ),
+                ],
+            ),
+            _batch(rig_3_b, []),
+        ]
+        precise = _batch(
+            rig_1_a,
+            [
+                Detection(
+                    label="tumbler",
+                    confidence=0.45,
+                    bbox=(20.0, 20.0, 40.0, 40.0),
+                    camera_id=rig_1_a,
+                    representative_pixel=(30.0, 40.0),
+                ),
+                Detection(
+                    label="bench",
+                    confidence=0.55,
+                    bbox=(10.0, 10.0, 80.0, 80.0),
+                    camera_id=rig_1_a,
+                ),
+            ],
+        )
+        pipeline = _pipeline(
+            lightweight=initial,
+            refreshed_lightweight=initial,
+            precise=precise,
+            target_camera_rescue=rescue,
+            target_roi_rescue=_batch(rig_1_a, []),
+            frames=[_frame(rig_1_a, tag=b"\x11"), _frame(rig_3_b, tag=b"\x11")],
+            refreshed_frames=[_frame(rig_1_a, tag=b"\x22"), _frame(rig_3_b, tag=b"\x22")],
+        )
+        result = pipeline.run(command, client=object())
+        self.assertEqual(result.camera_id, rig_1_a)
+        self.assertEqual(result.target_type, "tumbler")
+        self.assertEqual(pipeline.last_trace.target_roi_rescue_calls, 0)
+        self.assertEqual(pipeline.last_trace.target_camera_rescue_calls, 1)
+        self.assertFalse(pipeline.last_trace.used_preserved_camera_target)
+
+
 if __name__ == "__main__":
     unittest.main()
