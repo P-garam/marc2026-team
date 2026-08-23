@@ -11,7 +11,14 @@ from .detector import (
     YOLOEVisionDetector,
 )
 from .image_adapter import RGBFrame, ROSImageAdapter
-from .rescue import MUG_RESCUE_PRESET, landmark_rescue_preset, target_rescue_preset
+from .rescue import (
+    MUG_RESCUE_PRESET,
+    ROIRescuePreset,
+    SUNBLOCK_ROI_RESCUE_PRESET,
+    landmark_rescue_preset,
+    target_rescue_preset,
+    target_roi_rescue_preset,
+)
 from .tiling import TiledInferenceConfig
 from .evaluation import (
     CameraLatencySummary,
@@ -44,8 +51,11 @@ __all__ = [
     "LatencyInput",
     "LatencyReport",
     "MUG_RESCUE_PRESET",
+    "ROIRescuePreset",
+    "SUNBLOCK_ROI_RESCUE_PRESET",
     "landmark_rescue_preset",
     "target_rescue_preset",
+    "target_roi_rescue_preset",
     "RGBFrame",
     "ROSImageAdapter",
     "TiledInferenceConfig",

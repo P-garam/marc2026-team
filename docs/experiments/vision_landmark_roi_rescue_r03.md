@@ -55,11 +55,18 @@ picnic table이 없는 `rig_3_c`의 taxi 영역 오탐 confidence가 `0.200665`�
 ## 2. ROI inference 계약
 
 ```python
+from agent.vision_detector import target_roi_rescue_preset
+
+roi_config = target_roi_rescue_preset(parsed.target)
+if roi_config is None:
+    # 검증된 ROI rescue preset이 없는 target은 실행하지 않는다.
+    return
+
 batch = detector.detect_region(
     frame=selected_frame,
     roi_bbox=landmark_detection.bbox,
-    preset=target_rescue_preset(parsed.target),
-    padding_ratio=0.25,
+    preset=roi_config.inference_preset,
+    padding_ratio=roi_config.padding_ratio,
 )
 ```
 
@@ -67,8 +74,12 @@ batch = detector.detect_region(
 
 - `frame`: 원본 CCTV `RGBFrame` 한 개
 - `roi_bbox`: 원본 CCTV 좌표계 `(x1, y1, x2, y2)`
-- `preset`: Runtime이 선택한 target 또는 landmark 전용 `InferencePreset`
-- `padding_ratio`: bbox 가로·세로 길이에 대한 각 방향 확장 비율
+- `preset`: Vision의 ROI rescue registry가 제공한 target 전용 `InferencePreset`
+- `padding_ratio`: 같은 ROI rescue registry가 제공한 bbox 확장 비율
+
+Runtime은 canonical target만 `target_roi_rescue_preset()`에 전달한다. visual prompt,
+alias, `imgsz`, confidence와 padding은 Vision이 함께 관리한다. 반환값이 `None`이면
+해당 target에는 배포가 검증된 ROI rescue 설정이 없다는 뜻이므로 호출하지 않는다.
 
 ROI는 padding 적용 후 원본 frame 범위로 clamp한다. 원본 frame과 겹치지 않거나
 면적이 없는 bbox, 음수 padding은 `ValueError`로 거부한다.
@@ -248,11 +259,14 @@ confidence threshold: 0.10
 
 ### Runtime 전달 결론
 
-- 새 Vision API는 필요하지 않으며 현재 `detect_region()` 계약을 그대로 사용한다.
-- lf04는 canonical landmark rescue 후 target-specific ROI rescue 후보로 연결할 수
-  있다.
+- 새 inference 실행 경로는 만들지 않고 현재 `detect_region()` 계약을 그대로 사용한다.
+- Runtime은 `target_roi_rescue_preset(canonical_target)`으로 Vision 소유 설정을
+  조회하고 `inference_preset`과 `padding_ratio`를 그대로 `detect_region()`에 전달한다.
+- production ROI rescue registry에는 lf04에서 검증한 `sunblock`만 등록한다.
+  visual prompt는 `white sunscreen bottle`, `imgsz=1600`, confidence와 ROI padding은
+  각각 `0.10`이며 결과 label은 `sunblock`으로 변환된다.
 - lf02는 동일 구조가 동작했지만 추가 positive frame 검증 전에는 기본 Runtime에
-  고정 적용하지 않는다.
+  고정 적용하거나 production registry에 등록하지 않는다.
 - Vision은 camera 선택, relation 판단, proposal call budget, target-only merge와
   camera re-selection을 수행하지 않는다.
 - 기본 Lightweight `416 / 0.10`, Precise preset, 공통 스키마는 변경하지 않는다.

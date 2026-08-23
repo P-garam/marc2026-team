@@ -16,13 +16,16 @@ from agent.vision_detector import (
     DetectionBatch,
     InferencePreset,
     MUG_RESCUE_PRESET,
+    ROIRescuePreset,
     RGBFrame,
+    SUNBLOCK_ROI_RESCUE_PRESET,
     TiledInferenceConfig,
     VisionDetection,
     VisionDetectionBatch,
     YOLOEVisionDetector,
     landmark_rescue_preset,
     target_rescue_preset,
+    target_roi_rescue_preset,
 )
 from agent.vision_detector.detector import _require_offline_clip_dependency
 
@@ -369,6 +372,32 @@ class YOLOEVisionDetectorTests(unittest.TestCase):
         self.assertEqual(tumbler.image_size, 1280)
         self.assertEqual(tumbler.confidence, 0.25)
         self.assertEqual(tumbler.name, "target-rescue-tumbler")
+
+    def test_target_roi_rescue_preset_exposes_validated_sunblock_contract(self):
+        config = target_roi_rescue_preset("sunblock")
+        self.assertIs(config, SUNBLOCK_ROI_RESCUE_PRESET)
+        self.assertIs(
+            target_roi_rescue_preset("sunscreen_bottle"),
+            SUNBLOCK_ROI_RESCUE_PRESET,
+        )
+
+        preset = config.inference_preset
+        self.assertEqual(preset.name, "sunblock-roi-rescue")
+        self.assertEqual(preset.prompts, ("white sunscreen bottle",))
+        self.assertEqual(preset.image_size, 1600)
+        self.assertEqual(preset.confidence, 0.10)
+        self.assertEqual(
+            preset.label_aliases,
+            (("white sunscreen bottle", "sunblock"),),
+        )
+        self.assertEqual(config.padding_ratio, 0.10)
+
+    def test_target_roi_rescue_preset_skips_unvalidated_targets(self):
+        self.assertIsNone(target_roi_rescue_preset("tumbler"))
+        with self.assertRaisesRegex(ValueError, "target must not be empty"):
+            target_roi_rescue_preset("  ")
+        with self.assertRaisesRegex(ValueError, "padding_ratio"):
+            ROIRescuePreset(MUG_RESCUE_PRESET, -0.1)
 
     def test_visual_prompt_alias_preserves_canonical_common_label(self):
         model = FakeModel(
