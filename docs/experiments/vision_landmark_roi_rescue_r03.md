@@ -133,3 +133,127 @@ lf02와 lf04에 대해 가능하면 같은 round의 다음 자료를 보존한�
 landmark recall, negative-camera false positive와 latency를 기록한다. 현재
 `DO NOT APPLY`로 판정한 visual prompt는 비교 실험에만 사용한다. 모델 가중치,
 원본 이미지와 전체 실험 로그는 일반 Git commit에 포함하지 않는다.
+
+## 5. lf02 / lf04 실제 Practice frame 추가 검증
+
+R03 Practice에서 캡처한 다음 두 시나리오의 6-camera PNG를 사용했다.
+
+- `lf02_tumbler_bench`
+- `lf04_sunblock_table`
+- camera: `rig_1_a`, `rig_2_b`, `rig_2_c`, `rig_3_b`, `rig_3_c`, `rig_7_a`
+- 모든 frame: 1280×720, capture summary `PASS (6/6)`
+- 모델: YOLOE-26N-Seg
+- 로컬 검증 GPU: NVIDIA GeForce RTX 4070 SUPER
+
+평가 위치는 화면과 문제 관계를 수동 검토해 원본 frame에 주석했다. 공식 scorer의
+내부 GT pixel annotation을 받은 것은 아니므로, 아래 수치는 모델 후보 비교와 Runtime
+연결 결정을 위한 실험 결과로 사용한다.
+
+### lf04 picnic-table landmark discovery
+
+`picnic table`, `imgsz=1280`의 camera별 최고 confidence는 다음과 같았다.
+
+| camera | 실제 picnic table | 최고 confidence |
+| --- | --- | ---: |
+| `rig_1_a` | 있음 | `0.187661` |
+| `rig_2_b` | 없음 | `0.024726` |
+| `rig_2_c` | 없음 | detection 없음 |
+| `rig_3_b` | 있음 | `0.034428` |
+| `rig_3_c` | 없음 | `0.018010` |
+| `rig_7_a` | 없음 | detection 없음 |
+
+기존 `landmark_rescue_preset("picnic_table")`의 `confidence=0.15`에서는 target과
+같은 `rig_1_a` landmark를 복구했고 음성 camera FP는 없었다. 다른 실제 picnic
+table이 있는 `rig_3_b`까지 포함한 multi-view recall은 `1/2`다.
+
+이 frame만 보면 threshold `0.03`에서 두 positive camera를 모두 복구하고 FP가
+없지만, 음성 `rig_2_b` 최고값 `0.024726`과의 간격이 작다. 전역 threshold를
+`0.03`으로 낮추지 않고 기존 `0.15`를 유지한다.
+
+`wooden picnic table`, `confidence=0.15`는 이 frame에서 positive `2/2`, 음성
+camera FP `0`이었지만 이전 R02 frame의 taxi 오탐 결과가 있으므로 배포 preset에는
+추가하지 않는다.
+
+**판정: canonical landmark rescue 유지**
+
+### lf02 bench proposal → tumbler ROI
+
+canonical `bench`, `imgsz=1280`, `confidence=0.15`로 만든 proposal은 다음과
+같았다.
+
+| camera | proposal 수 |
+| --- | ---: |
+| `rig_1_a` | 5 |
+| `rig_2_b` | 2 |
+| `rig_2_c` | 0 |
+| `rig_3_b` | 2 |
+| `rig_3_c` | 1 |
+| `rig_7_a` | 0 |
+
+target을 포함한 `rig_1_a` proposal에 `detect_region()`을 적용한 결과, 가장 잘
+분리된 설정은 다음과 같았다.
+
+```text
+prompt: small black tumbler
+canonical label: tumbler
+imgsz: 1600
+ROI padding: 0.25
+confidence threshold: 0.09
+```
+
+- target confidence: `0.100135`
+- target bbox: `(778.7902, 156.7329, 791.2864, 169.5163)`
+- 음성 camera proposal의 최고 confidence: `0.018307`
+- 최종 `DetectionBatch` detection: target 1개
+- 원본 `camera_id / width / height`: `rig_1_a / 1280 / 720`
+- warm-state 단일 ROI 평균 wall latency: `23.688 ms` (10회)
+
+현재 frame에서는 target과 음성 후보를 분리했지만 threshold 대비 target margin이
+약 `0.0101`이고 positive frame이 한 장뿐이다. 전역 preset 또는 무조건 실행하는
+rescue로 등록하지 않는다.
+
+또한 target을 포함한 큰 bench proposal은 `rig_1_a`에서 confidence 순위 5번째였다.
+단순 confidence top-3만 사용하면 target ROI를 누락한다. Runtime call budget을 정할
+때는 confidence top-K만 사용하지 말고 큰 면적 proposal 보존 등의 전략을 별도로
+검증해야 한다.
+
+**판정: `MORE DATA REQUIRED`**
+
+### lf04 picnic-table/bench proposal → sunblock ROI
+
+canonical picnic-table `confidence=0.15`에서는 `rig_1_a` proposal 한 개만 남았다.
+해당 ROI에서 다음 설정이 안정적으로 target을 반환했다.
+
+```text
+prompt: white sunscreen bottle
+canonical label: sunblock
+imgsz: 1600
+ROI padding: 0.10
+confidence threshold: 0.10
+```
+
+- target confidence: `0.274064`
+- target bbox: `(580.0220, 375.4945, 588.3813, 389.4461)`
+- canonical picnic-table 경로의 음성 camera ROI 호출: 없음
+- bench fallback proposal 10개를 강제로 검사한 경우에도 음성 camera FP: `0`
+- 최종 `DetectionBatch` detection: target 1개
+- 원본 `camera_id / width / height`: `rig_1_a / 1280 / 720`
+- warm-state 단일 ROI 평균 wall latency: `19.703 ms` (10회)
+
+`small white bottle`은 같은 ROI에서 더 높은 `0.337114`를 반환했지만, broad
+`bottle → sunblock` alias로 일반화하지 않는다. `white sunscreen bottle`은 target
+의미가 포함된 실험용 visual prompt로만 사용한다.
+
+**판정: `RESCUE CANDIDATE`**
+
+### Runtime 전달 결론
+
+- 새 Vision API는 필요하지 않으며 현재 `detect_region()` 계약을 그대로 사용한다.
+- lf04는 canonical landmark rescue 후 target-specific ROI rescue 후보로 연결할 수
+  있다.
+- lf02는 동일 구조가 동작했지만 추가 positive frame 검증 전에는 기본 Runtime에
+  고정 적용하지 않는다.
+- Vision은 camera 선택, relation 판단, proposal call budget, target-only merge와
+  camera re-selection을 수행하지 않는다.
+- 기본 Lightweight `416 / 0.10`, Precise preset, 공통 스키마는 변경하지 않는다.
+- 원본 Practice frame, 모델 가중치와 전체 실험 로그는 Git에 포함하지 않는다.
