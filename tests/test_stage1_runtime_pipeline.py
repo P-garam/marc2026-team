@@ -1720,6 +1720,65 @@ class TestStage1LandmarkRescueFallback(unittest.TestCase):
         self.assertEqual(pipeline.last_trace.anchor_source, "direct")
         self.assertFalse(pipeline.last_trace.anchor_is_fallback)
 
+    def test_r8_rescue_validation_failure_does_not_abort_pipeline(self):
+        """Malformed targeted rescue output must not fail Stage 1."""
+        command = "Find the mug on the picnic table."
+        light = _batch(
+            CAM,
+            [
+                Detection(
+                    label="mug",
+                    confidence=0.8,
+                    bbox=(695.0, 181.0, 714.0, 200.0),
+                    camera_id=CAM,
+                    representative_pixel=(704.0, 200.0),
+                ),
+            ],
+        )
+        precise = _batch(
+            CAM,
+            [
+                Detection(
+                    label="mug",
+                    confidence=0.85,
+                    bbox=(695.0, 181.0, 714.0, 200.0),
+                    camera_id=CAM,
+                    representative_pixel=(704.0, 200.0),
+                ),
+            ],
+        )
+        bad_rescue = DetectionBatch(
+            camera_id=CAM,
+            image_width=2,
+            image_height=2,
+            detections=(
+                Detection(
+                    label="picnic table",
+                    confidence=0.42,
+                    bbox=(0.0, 0.0, 2.0, 2.0),
+                    camera_id=CAM,
+                ),
+            ),
+        )
+        pipeline = _pipeline(
+            lightweight=[light],
+            precise=precise,
+            landmark_rescue=bad_rescue,
+        )
+        with self.assertLogs("agent.stage1_runtime", level="WARNING") as cm:
+            result = pipeline.run(command, client=object())
+        self.assertEqual(result.target_type, "mug")
+        self.assertEqual(pipeline.last_trace.landmark_rescue_calls, 1)
+        self.assertFalse(pipeline.last_trace.used_landmark_rescue)
+        self.assertIsNone(pipeline.last_trace.selected_landmark_label)
+        self.assertTrue(
+            any(
+                "landmark rescue failed" in line
+                and "image size mismatch" in line
+                for line in cm.output
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

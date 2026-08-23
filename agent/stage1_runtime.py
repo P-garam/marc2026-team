@@ -511,7 +511,7 @@ class Stage1RuntimePipeline:
             trace.landmark_rescue_calls = 1
         except Exception as exc:
             logger.warning(
-                "landmark rescue failed camera_id=%s landmark=%s: %s",
+                "landmark rescue failed camera_id=%s landmark=%s reason=%s",
                 precise_batch.camera_id,
                 desired,
                 exc,
@@ -519,22 +519,32 @@ class Stage1RuntimePipeline:
             )
             return precise_batch, 0
 
-        logger.info(
-            "landmark rescue detail camera=%s landmark=%s detections=%s",
-            rescue_batch.camera_id,
-            desired,
-            _detection_detail(rescue_batch),
-        )
-        if rescue_batch.camera_id != precise_batch.camera_id:
-            raise ResultBuildError(
-                "landmark rescue batch camera_id does not match precise batch: "
-                f"{rescue_batch.camera_id!r} != {precise_batch.camera_id!r}",
-                which="camera_id",
+        try:
+            logger.info(
+                "landmark rescue detail camera=%s landmark=%s detections=%s",
+                rescue_batch.camera_id,
+                desired,
+                _detection_detail(rescue_batch),
             )
+            if rescue_batch.camera_id != precise_batch.camera_id:
+                raise ResultBuildError(
+                    "landmark rescue batch camera_id does not match precise batch: "
+                    f"{rescue_batch.camera_id!r} != {precise_batch.camera_id!r}",
+                    which="camera_id",
+                )
 
-        combined, added = self._append_landmark_only_from_batch(
-            precise_batch, rescue_batch, desired
-        )
+            combined, added = self._append_landmark_only_from_batch(
+                precise_batch, rescue_batch, desired
+            )
+        except ResultBuildError as exc:
+            logger.warning(
+                "landmark rescue failed camera_id=%s landmark=%s reason=%s",
+                precise_batch.camera_id,
+                desired,
+                exc,
+            )
+            return precise_batch, 0
+
         if added:
             trace.used_landmark_rescue = True
             logger.info(
