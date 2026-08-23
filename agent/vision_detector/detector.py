@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 from importlib import import_module
+import math
 import os
 from pathlib import Path
 from time import perf_counter
@@ -188,6 +189,74 @@ def _restore_bbox(
     return restored
 
 
+def _region_bounds(
+    roi_bbox: Sequence[float],
+    *,
+    frame_width: int,
+    frame_height: int,
+    padding_ratio: float,
+) -> tuple[int, int, int, int]:
+    """Expand and clamp one original-frame ROI to integer crop bounds."""
+
+    try:
+        values = tuple(float(value) for value in roi_bbox)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("roi_bbox must contain four finite numbers") from exc
+    if len(values) != 4 or not all(math.isfinite(value) for value in values):
+        raise ValueError("roi_bbox must contain four finite numbers")
+
+    try:
+        padding = float(padding_ratio)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("padding_ratio must be finite and non-negative") from exc
+    if not math.isfinite(padding) or padding < 0.0:
+        raise ValueError("padding_ratio must be finite and non-negative")
+
+    x1, y1, x2, y2 = values
+    if x2 <= x1 or y2 <= y1:
+        raise ValueError("roi_bbox must satisfy x1 < x2 and y1 < y2")
+
+    pad_x = (x2 - x1) * padding
+    pad_y = (y2 - y1) * padding
+    left = max(0, min(frame_width, math.floor(x1 - pad_x)))
+    top = max(0, min(frame_height, math.floor(y1 - pad_y)))
+    right = max(0, min(frame_width, math.ceil(x2 + pad_x)))
+    bottom = max(0, min(frame_height, math.ceil(y2 + pad_y)))
+    if right <= left or bottom <= top:
+        raise ValueError("expanded roi_bbox does not overlap the frame")
+    return left, top, right, bottom
+
+
+def _clamp_detection_to_frame(
+    detection: VisionDetection,
+    *,
+    frame_width: int,
+    frame_height: int,
+) -> VisionDetection:
+    """Clamp a remapped region detection to original CCTV frame bounds."""
+
+    x1, y1, x2, y2 = detection.bbox
+    representative = detection.representative_pixel
+    if representative is not None:
+        representative = (
+            max(0.0, min(float(frame_width), representative[0])),
+            max(0.0, min(float(frame_height), representative[1])),
+        )
+    return VisionDetection(
+        label=detection.label,
+        confidence=detection.confidence,
+        bbox=(
+            max(0.0, min(float(frame_width), x1)),
+            max(0.0, min(float(frame_height), y1)),
+            max(0.0, min(float(frame_width), x2)),
+            max(0.0, min(float(frame_height), y2)),
+        ),
+        representative_pixel=representative,
+        prompt=detection.prompt,
+        mask_rle=detection.mask_rle,
+    )
+
+
 class YOLOEVisionDetector:
     """Run YOLOE-26N-Seg and return the shared Stage 1 contract.
 
@@ -340,6 +409,74 @@ class YOLOEVisionDetector:
             preset=preset,
             config=config,
         ).to_common()
+
+    def detect_region(
+        self,
+        frame: RGBFrame,
+        roi_bbox: Sequence[float],
+        preset: InferencePreset,
+        padding_ratio: float = 0.25,
+    ) -> CommonDetectionBatch:
+        """Infer inside one landmark ROI and return original-frame coordinates.
+
+        ``roi_bbox`` uses the original CCTV frame's ``(x1, y1, x2, y2)``
+        coordinates.  The crop is expanded, clamped to the frame, and inferred
+        independently.  Returned boxes are offset back to the original frame;
+        the common batch retains the input frame's camera ID and full width and
+        height.  Landmark reasoning and camera selection remain the caller's
+        responsibility.
+        """
+
+        return self.detect_local_region(
+            frame=frame,
+            roi_bbox=roi_bbox,
+            preset=preset,
+            padding_ratio=padding_ratio,
+        ).to_common()
+
+    def detect_local_region(
+        self,
+        frame: RGBFrame,
+        roi_bbox: Sequence[float],
+        preset: InferencePreset,
+        padding_ratio: float = 0.25,
+    ) -> VisionDetectionBatch:
+        """Run one ROI while retaining Vision-only diagnostic metadata."""
+
+        if not isinstance(frame, RGBFrame):
+            raise TypeError("region detection requires an RGBFrame")
+        left, top, right, bottom = _region_bounds(
+            roi_bbox,
+            frame_width=frame.width,
+            frame_height=frame.height,
+            padding_ratio=padding_ratio,
+        )
+        crop_rgb = frame.to_ndarray()[top:bottom, left:right, :].copy()
+        crop_frame = RGBFrame(
+            camera_id=frame.camera_id,
+            width=right - left,
+            height=bottom - top,
+            data=crop_rgb.tobytes(),
+            timestamp_sec=frame.timestamp_sec,
+        )
+        crop_batch = self.detect_local_with_preset(crop_frame, preset)
+        remapped = tuple(
+            _clamp_detection_to_frame(
+                offset_detection(detection, left, top),
+                frame_width=frame.width,
+                frame_height=frame.height,
+            )
+            for detection in crop_batch.detections
+        )
+        return VisionDetectionBatch(
+            source_id=frame.camera_id,
+            image_width=frame.width,
+            image_height=frame.height,
+            detections=deduplicate_detections(remapped, 0.50),
+            model_name=crop_batch.model_name,
+            inference_ms=crop_batch.inference_ms,
+            timestamp_sec=frame.timestamp_sec,
+        )
 
     def detect_local_tiled(
         self,
