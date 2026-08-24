@@ -78,7 +78,7 @@ class TestTargetSelector(unittest.TestCase):
 
     def test_empty_detections(self):
         selected = TargetSelector.select_target(
-            ParsedCommand(raw_command="사람", target="person"), 
+            ParsedCommand(raw_command="사람", target="person"),
             DetectionBatch(camera_id="cam_01", detections=[])
         )
         self.assertIsNone(selected)
@@ -116,6 +116,21 @@ class TestTargetSelector(unittest.TestCase):
         self.assertIsNotNone(selected)
         self.assertEqual(selected.detection.bbox[1], 60.0)  # Near person chosen
         self.assertIn("Relation match 'near'(+30)", selected.match_reason)
+
+    def test_relation_beside_scoring(self):
+        parsed = ParsedCommand(raw_command="옆에", target="person", landmark="bench", relation="beside")
+        batch = DetectionBatch(
+            camera_id="cam_01",
+            detections=[
+                Detection(label="bench", confidence=1.0, bbox=(90.0, 10.0, 110.0, 50.0), camera_id="cam_01"),
+                Detection(label="person", confidence=1.0, bbox=(90.0, 60.0, 110.0, 100.0), camera_id="cam_01"), # center (100, 80). dist = 50 <= 80 (near)
+                Detection(label="person", confidence=1.0, bbox=(200.0, 10.0, 220.0, 50.0), camera_id="cam_01"), # center (210, 30). dist = 110 > 80 (not near)
+            ]
+        )
+        selected = TargetSelector.select_target(parsed, batch)
+        self.assertIsNotNone(selected)
+        self.assertEqual(selected.detection.bbox[1], 60.0)  # Beside person chosen
+        self.assertIn("Relation match 'beside'(+30)", selected.match_reason)
 
     def test_select_target_no_landmark(self):
         parsed = ParsedCommand(
@@ -174,7 +189,7 @@ class TestTargetSelector(unittest.TestCase):
                 Detection(label="person", confidence=0.9, bbox=(100.0, 10.0, 150.0, 50.0), camera_id="cam_C") # Right
             ]
         )
-        
+
         selected_cam = TargetSelector.select_camera(parsed, [batch_a, batch_b, batch_c])
         self.assertIsNotNone(selected_cam)
         self.assertIsInstance(selected_cam, CameraSelection)
@@ -204,7 +219,7 @@ class TestTargetSelector(unittest.TestCase):
             detections=[Detection(label="red mug", confidence=1.0, bbox=(0,0,10,10), camera_id="cam_01")]
         )
         self.assertEqual(TargetSelector.select_target(parsed_mug, batch_mug).detection.label, "red mug")
-        
+
         # test small white bottle -> sunblock
         parsed_sunblock = ParsedCommand(raw_command="썬크림", target="sunblock")
         batch_sunblock = DetectionBatch(
@@ -284,7 +299,7 @@ class TestTargetSelector(unittest.TestCase):
         # target O / landmark X 카메라와 target X / landmark O 카메라가 같이 있을 때
         # target 카메라가 유지되어야 함.
         parsed = ParsedCommand(raw_command="테이블 위 텀블러", target="tumbler", landmark="table")
-        
+
         # Cam A: Target O / Landmark X
         batch_a = DetectionBatch(
             camera_id="cam_A",
@@ -295,7 +310,7 @@ class TestTargetSelector(unittest.TestCase):
             camera_id="cam_B",
             detections=[Detection(label="table", confidence=0.8, bbox=(10,10,50,50), camera_id="cam_B")]
         )
-        
+
         selected_cam = TargetSelector.select_camera(parsed, [batch_a, batch_b])
         self.assertIsNotNone(selected_cam)
         self.assertEqual(selected_cam.camera_id, "cam_A")

@@ -31,12 +31,12 @@ class TargetSelector:
         """Check if target and landmark satisfy the given relation based on 2D bounding boxes. Returns None if relation is unsupported."""
         tx_min, ty_min, tx_max, ty_max = target_bbox
         lx_min, ly_min, lx_max, ly_max = landmark_bbox
-        
+
         t_cx = (tx_min + tx_max) / 2.0
         t_cy = (ty_min + ty_max) / 2.0
         l_cx = (lx_min + lx_max) / 2.0
         l_cy = (ly_min + ly_max) / 2.0
-        
+
         t_width = tx_max - tx_min
         t_height = ty_max - ty_min
         l_width = lx_max - lx_min
@@ -47,13 +47,13 @@ class TargetSelector:
             return t_cx < l_cx
         elif relation == "right":
             return t_cx > l_cx
-        elif relation == "near":
+        elif relation in ("near", "beside"):
             import math
             dist = math.hypot(t_cx - l_cx, t_cy - l_cy)
             # Threshold: max dimension of the landmark * 2.0 as heuristic
             threshold = max(l_width, l_height) * 2.0
             return dist <= threshold
-            
+
         return None
 
     @classmethod
@@ -95,7 +95,7 @@ class TargetSelector:
                 # We have a specific landmark detection to pair with
                 score += 45.0
                 reasons.append(f"Proximity to '{desired_landmark}'(+45)")
-                
+
                 if parsed_command.relation:
                     rel_match = cls.check_relation(target_cand.bbox, landmark_cand.bbox, parsed_command.relation)
                     if rel_match is True:
@@ -104,13 +104,13 @@ class TargetSelector:
                     elif rel_match is False:
                         score -= 20.0
                         reasons.append(f"Relation mismatch '{parsed_command.relation}'(-20)")
-                        
+
                 # Add vision's near_landmark hint if available to disambiguate multiple targets
                 cand_landmark = normalize_label(target_cand.near_landmark)
                 if cand_landmark == desired_landmark:
                     score += 15.0
                     reasons.append("Vision near_landmark match(+15)")
-                    
+
             else:
                 # Fallback to Vision's near_landmark if no explicit landmark_cand is paired
                 cand_landmark = normalize_label(target_cand.near_landmark)
@@ -141,21 +141,21 @@ class TargetSelector:
 
         desired_landmark = normalize_label(parsed_command.landmark) if parsed_command.landmark else None
         target_type = normalize_label(parsed_command.target)
-        
+
         target_cands = []
         landmark_cands = []
-        
+
         for det in detection_batch.detections:
             cand_label = normalize_label(det.label)
             if cand_label == target_type:
                 target_cands.append(det)
             if desired_landmark and cand_label == desired_landmark:
                 landmark_cands.append(det)
-                
+
         # If no explicit landmark candidates found, add a None so we still evaluate targets
         if not landmark_cands:
             landmark_cands = [None]
-            
+
         best_target = None
         best_landmark = None
         highest_score = -1000.0
@@ -193,17 +193,17 @@ class TargetSelector:
         batches: Sequence[DetectionBatch]
     ) -> Sequence[DetectionBatch]:
         """Narrow down camera candidates based on the parsed landmark.
-        
-        If a landmark is specified, filters the candidate cameras to only those 
+
+        If a landmark is specified, filters the candidate cameras to only those
         that detect the landmark in the lightweight vision pass. If the landmark
         is not detected in any camera, falls back to the original full batches.
         """
         desired_landmark = normalize_label(parsed_command.landmark) if parsed_command.landmark else None
         target_type = normalize_label(parsed_command.target) if parsed_command.target else None
-        
+
         if not desired_landmark:
             return batches
-            
+
         # target-positive 카메라가 하나라도 있으면 기존 target 기반 selection을 그대로 사용
         if target_type:
             has_target = False
@@ -224,11 +224,11 @@ class TargetSelector:
             )
             if has_landmark:
                 narrowed.append(batch)
-        
+
         if not narrowed:
             # Fallback to original batches if landmark is not found to avoid losing the target
             return batches
-            
+
         return narrowed
 
     @classmethod
@@ -242,17 +242,17 @@ class TargetSelector:
         best_score = -2000.0
         best_reason = ""
         best_camera_id = ""
-        
+
         # 1. Landmark 기반 카메라 후보 축소 (Camera Narrowing)
         narrowed_batches = cls.narrow_cameras(parsed_command, batches)
-        
+
         for batch in narrowed_batches:
             if not batch.detections:
                 continue
-                
+
             desired_landmark = normalize_label(parsed_command.landmark) if parsed_command.landmark else None
             target_type = normalize_label(parsed_command.target)
-            
+
             target_cands = []
             landmark_cands = []
             for det in batch.detections:
@@ -261,13 +261,13 @@ class TargetSelector:
                     target_cands.append(det)
                 if desired_landmark and cand_label == desired_landmark:
                     landmark_cands.append(det)
-            
+
             if not landmark_cands:
                 landmark_cands = [None]
-                
+
             batch_highest_score = -2000.0
             batch_best_reason = ""
-            
+
             if not target_cands and desired_landmark and landmark_cands and landmark_cands[0] is not None:
                 # 타겟이 Lightweight에서 누락되었지만 랜드마크는 탐지된 경우의 Fallback 스코어 부여
                 # 실제 타겟 탐지 스코어보다는 낮지만, 아무것도 없는(-2000.0) 상태보다는 높게 설정
@@ -283,7 +283,7 @@ class TargetSelector:
                         if score > batch_highest_score:
                             batch_highest_score = score
                             batch_best_reason = ", ".join(reasons)
-            
+
             if batch_highest_score > best_score:
                 best_score = batch_highest_score
                 best_batch = batch
@@ -296,10 +296,10 @@ class TargetSelector:
                     "Keeping %s as deterministic fallback.",
                     batch.camera_id, batch_highest_score, best_camera_id, best_camera_id
                 )
-                
+
         if best_batch is None:
             return None
-            
+
         return CameraSelection(
             camera_id=best_camera_id,
             score=round(best_score, 2),
@@ -310,8 +310,8 @@ class TargetSelector:
     @classmethod
     def get_representative_pixel(cls, target: Detection) -> Tuple[float, float]:
         """Compute ground-level contact coordinate in image pixel space.
-        
-        To overcome ground-level Z-variance, we avoid box center points 
+
+        To overcome ground-level Z-variance, we avoid box center points
         and instead compute the bottom-center coordinate of the bounding box.
         """
         if target.representative_pixel and len(target.representative_pixel) >= 2:
