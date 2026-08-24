@@ -349,3 +349,11 @@ Runtime 변경 없이 preset만 추가할 수 있는 계약은 준비돼 있지�
 변화만으로 누락될 수 있다. 다음 등록 검토에는 서로 다른 Practice round에서 캡처한
 독립 positive frame과 전체 6-camera bench ROI가 필요하다. 합성 변형 결과는 독립
 positive 표본으로 계산하지 않는다.
+
+## 8. Stage 1 전체 LF 후속 감사
+
+2026-08-24에 추가 확보한 umbrella 4개, tumbler 4개, pencilcase 1개 problem의
+6-camera frame을 사용한 후속 결과는
+[`vision_stage1_lf_failure_audit_r03.md`](vision_stage1_lf_failure_audit_r03.md)에
+정리했다. 여러 독립 scene에서도 안전한 공통 threshold가 확인되지 않아 umbrella,
+tumbler, pencilcase production preset은 추가하지 않는다.

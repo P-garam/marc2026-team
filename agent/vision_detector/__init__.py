@@ -20,7 +20,7 @@ from .rescue import (
     target_rescue_preset,
     target_roi_rescue_preset,
 )
-from .tiling import TiledInferenceConfig
+from .tiling import RegionSearchConfig, TiledInferenceConfig
 from .evaluation import (
     CameraLatencySummary,
     DetectionEvaluationReport,
@@ -60,6 +60,7 @@ __all__ = [
     "target_roi_rescue_preset",
     "RGBFrame",
     "ROSImageAdapter",
+    "RegionSearchConfig",
     "TiledInferenceConfig",
     "VisionDetection",
     "VisionDetectionBatch",
