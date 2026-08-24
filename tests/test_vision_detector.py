@@ -41,6 +41,75 @@ class FakeTensor:
         return self.values
 
 
+class FakeTextRow:
+    """One prompt row sliced from a FakeTextPE, shaped like (D,)."""
+
+    def __init__(self, values):
+        self.values = list(values)
+
+    @property
+    def shape(self):
+        return (len(self.values),)
+
+    def detach(self):
+        return self
+
+    def cpu(self):
+        return self
+
+    def clone(self):
+        return FakeTextRow(self.values)
+
+    def to(self, device):
+        return self
+
+    @classmethod
+    def stack_rows(cls, rows):
+        return FakeTextPE([list(row.values) for row in rows])
+
+
+class FakeTextPE:
+    """Minimal (1, N, D) stand-in for YOLOE get_text_pe output."""
+
+    def __init__(self, rows):
+        self.rows = [list(row) for row in rows]
+
+    @classmethod
+    def from_prompts(cls, prompts, dim: int = 4):
+        rows = []
+        for prompt in prompts:
+            # Deterministic, prompt-independent "embedding" for reuse tests.
+            seed = sum(ord(ch) for ch in prompt) + 17
+            rows.append([((seed + offset) % 97) / 97.0 for offset in range(dim)])
+        return cls(rows)
+
+    @property
+    def shape(self):
+        n = len(self.rows)
+        d = len(self.rows[0]) if n else 0
+        return (1, n, d)
+
+    def detach(self):
+        return self
+
+    def cpu(self):
+        return self
+
+    def clone(self):
+        return FakeTextPE(self.rows)
+
+    def to(self, device):
+        return self
+
+    def __getitem__(self, item):
+        if isinstance(item, tuple) and len(item) == 2 and item[0] == 0:
+            return FakeTextRow(self.rows[item[1]])
+        raise IndexError(item)
+
+    def __eq__(self, other):
+        return isinstance(other, FakeTextPE) and self.rows == other.rows
+
+
 class FakeBoxes:
     def __init__(self, xyxy=None, confidence=None, classes=None):
         self.xyxy = FakeTensor(xyxy or [[100.0, 120.0, 250.0, 420.0]])
@@ -76,8 +145,8 @@ class FakeModel:
         self.predict_history = []
 
     def get_text_pe(self, prompts):
-        self.embedding_history.append(prompts)
-        return ("embedding", tuple(prompts))
+        self.embedding_history.append(list(prompts))
+        return FakeTextPE.from_prompts(prompts)
 
     def set_classes(self, prompts, embeddings=None):
         self.prompts = prompts
@@ -355,12 +424,127 @@ class YOLOEVisionDetectorTests(unittest.TestCase):
         self.assertTrue(all(model.class_embedding_history))
         self.assertTrue(cached_timing.prompt_changed)
         self.assertTrue(cached_timing.embedding_cache_hit)
+        self.assertEqual(cached_timing.embedding_cache_source, "tuple")
         self.assertEqual(cached_timing.embedding_ms, 0.0)
         self.assertGreaterEqual(cached_timing.set_classes_ms, 0.0)
         self.assertGreaterEqual(cached_timing.predict_ms, 0.0)
         self.assertFalse(unchanged_timing.prompt_changed)
         self.assertIsNone(unchanged_timing.embedding_cache_hit)
+        self.assertIsNone(unchanged_timing.embedding_cache_source)
         self.assertEqual(unchanged_timing.set_classes_ms, 0.0)
+
+    def test_prompt_embedding_subset_reuse_avoids_get_text_pe(self):
+        model = FakeModel(
+            [FakeResult() for _ in range(5)]
+        )
+        detector = YOLOEVisionDetector(model=model)
+        multi = InferencePreset(
+            "multi",
+            ("taxi", "trash can", "vending machine"),
+            0.15,
+            640,
+        )
+        singles = [
+            InferencePreset("taxi", ("taxi",), 0.15, 1280),
+            InferencePreset("trash", ("trash can",), 0.15, 1280),
+            InferencePreset("vending", ("vending machine",), 0.15, 1280),
+        ]
+
+        with tempfile.TemporaryDirectory() as folder:
+            image = self._image_file(folder)
+            detector.detect_local_with_preset(image, multi)
+            timings = []
+            for preset in singles:
+                detector.detect_local_with_preset(image, preset)
+                timings.append(detector.last_timing)
+
+        self.assertEqual(model.embedding_history, [list(multi.prompts)])
+        self.assertEqual(
+            [timing.embedding_cache_source for timing in timings],
+            ["prompt_reuse", "prompt_reuse", "prompt_reuse"],
+        )
+        self.assertTrue(all(timing.embedding_cache_hit for timing in timings))
+        self.assertTrue(all(timing.embedding_ms == 0.0 for timing in timings))
+        self.assertEqual(
+            model.class_embedding_history[1],
+            FakeTextPE.from_prompts(("taxi",)),
+        )
+        self.assertEqual(
+            model.class_embedding_history[2],
+            FakeTextPE.from_prompts(("trash can",)),
+        )
+        self.assertEqual(
+            model.class_embedding_history[3],
+            FakeTextPE.from_prompts(("vending machine",)),
+        )
+
+    def test_prompt_embedding_reuse_preserves_request_order(self):
+        model = FakeModel([FakeResult(), FakeResult(), FakeResult()])
+        detector = YOLOEVisionDetector(model=model)
+        first = InferencePreset(
+            "first", ("taxi", "trash can"), 0.15, 640
+        )
+        reordered = InferencePreset(
+            "reordered", ("trash can", "taxi"), 0.15, 640
+        )
+
+        with tempfile.TemporaryDirectory() as folder:
+            image = self._image_file(folder)
+            detector.detect_local_with_preset(image, first)
+            detector.detect_local_with_preset(image, reordered)
+
+        self.assertEqual(model.embedding_history, [list(first.prompts)])
+        self.assertEqual(
+            detector.last_timing.embedding_cache_source, "prompt_reuse"
+        )
+        self.assertEqual(
+            model.class_embedding_history[-1],
+            FakeTextPE.from_prompts(("trash can", "taxi")),
+        )
+        self.assertEqual(model.prompt_history[-1], ["trash can", "taxi"])
+
+    def test_prompt_embedding_mixed_miss_does_not_partial_compose(self):
+        model = FakeModel([FakeResult(), FakeResult()])
+        detector = YOLOEVisionDetector(model=model)
+        known = InferencePreset("known", ("taxi", "trash can"), 0.15, 640)
+        mixed = InferencePreset(
+            "mixed", ("taxi", "brand new prompt"), 0.15, 640
+        )
+
+        with tempfile.TemporaryDirectory() as folder:
+            image = self._image_file(folder)
+            detector.detect_local_with_preset(image, known)
+            detector.detect_local_with_preset(image, mixed)
+
+        self.assertEqual(
+            model.embedding_history,
+            [list(known.prompts), list(mixed.prompts)],
+        )
+        self.assertEqual(detector.last_timing.embedding_cache_source, "miss")
+        self.assertFalse(detector.last_timing.embedding_cache_hit)
+        self.assertEqual(
+            model.class_embedding_history[-1],
+            FakeTextPE.from_prompts(mixed.prompts),
+        )
+
+    def test_prompt_embedding_duplicate_prompts_reuse(self):
+        model = FakeModel([FakeResult(), FakeResult()])
+        detector = YOLOEVisionDetector(model=model)
+        multi = InferencePreset("multi", ("taxi", "bench"), 0.15, 640)
+        dup = InferencePreset("dup", ("taxi", "taxi"), 0.15, 640)
+
+        with tempfile.TemporaryDirectory() as folder:
+            image = self._image_file(folder)
+            detector.detect_local_with_preset(image, multi)
+            detector.detect_local_with_preset(image, dup)
+
+        self.assertEqual(model.embedding_history, [list(multi.prompts)])
+        self.assertEqual(detector.last_timing.embedding_cache_source, "prompt_reuse")
+        self.assertEqual(
+            model.class_embedding_history[-1],
+            FakeTextPE.from_prompts(("taxi", "taxi")),
+        )
+        self.assertEqual(model.prompt_history[-1], ["taxi", "taxi"])
 
     def test_mug_rescue_uses_explicit_preset_and_common_contract(self):
         model = FakeModel(

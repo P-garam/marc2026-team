@@ -117,6 +117,8 @@ class VisionInferenceTiming:
     set_classes_ms: float
     predict_ms: float
     total_ms: float
+    # "tuple" | "prompt_reuse" | "miss" | None (unchanged active prompts)
+    embedding_cache_source: Optional[str] = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -124,6 +126,7 @@ class VisionInferenceTiming:
             "prompts": list(self.prompts),
             "prompt_changed": self.prompt_changed,
             "embedding_cache_hit": self.embedding_cache_hit,
+            "embedding_cache_source": self.embedding_cache_source,
             "embedding_ms": self.embedding_ms,
             "set_classes_ms": self.set_classes_ms,
             "predict_ms": self.predict_ms,
@@ -332,6 +335,8 @@ class YOLOEVisionDetector:
         self._model_was_injected = model is not None
         self._active_prompts: Optional[tuple[str, ...]] = None
         self._prompt_embedding_cache: dict[tuple[str, ...], Any] = {}
+        # Per-text rows sliced from YOLOE get_text_pe tensors shaped (1, N, D).
+        self._prompt_embedding_by_text: dict[str, Any] = {}
         self.last_timing: Optional[VisionInferenceTiming] = None
 
     def _load_model(self) -> Any:
@@ -387,34 +392,122 @@ class YOLOEVisionDetector:
             return embedding
         return move(device)
 
+    @staticmethod
+    def _prompt_embedding_rows(embeddings: Any, count: int) -> Optional[list[Any]]:
+        """Split a (1, N, D) / (N, D) text PE tensor into N independent rows.
+
+        YOLOE ``get_text_pe`` encodes each prompt independently (CLIP), then
+        applies a pointwise SwiGLU ``reprta`` on the last dim. Rows are therefore
+        safe to cache and restack in a different order. Non-tensor payloads
+        (unit-test fakes without a ``shape``) return ``None``.
+        """
+
+        shape = getattr(embeddings, "shape", None)
+        if shape is None:
+            return None
+        try:
+            dims = tuple(int(value) for value in shape)
+        except (TypeError, ValueError):
+            return None
+        if len(dims) == 3 and dims[0] == 1 and dims[1] == count:
+            return [embeddings[0, index] for index in range(count)]
+        if len(dims) == 2 and dims[0] == count:
+            return [embeddings[index] for index in range(count)]
+        return None
+
+    @staticmethod
+    def _stack_prompt_embedding_rows(rows: Sequence[Any]) -> Any:
+        """Rebuild a (1, N, D) text PE tensor from cached per-prompt rows."""
+
+        if not rows:
+            raise ValueError("cannot stack empty prompt embedding rows")
+        try:
+            from torch import stack as torch_stack
+        except ImportError:
+            torch_stack = None
+        if torch_stack is not None and all(
+            getattr(type(row), "__module__", "").startswith("torch") for row in rows
+        ):
+            return torch_stack(list(rows), dim=0).unsqueeze(0)
+        # FakeTextPE / FakeTextRow path used by unit tests without torch.
+        stack = getattr(type(rows[0]), "stack_rows", None)
+        if callable(stack):
+            return stack(rows)
+        raise TypeError(
+            "cached prompt embedding rows cannot be restacked; "
+            f"got {type(rows[0])!r}"
+        )
+
+    def _seed_prompt_embeddings(
+        self,
+        prompts: tuple[str, ...],
+        embeddings: Any,
+    ) -> None:
+        """Populate per-text cache rows when the PE layout is sliceable."""
+
+        rows = self._prompt_embedding_rows(embeddings, len(prompts))
+        if rows is None:
+            return
+        for prompt, row in zip(prompts, rows):
+            # Keep the first observed row for a text; later tuples may re-encode
+            # the same string but YOLOE PE is prompt-independent.
+            if prompt in self._prompt_embedding_by_text:
+                continue
+            self._prompt_embedding_by_text[prompt] = self._cache_embedding(row)
+
+    def _compose_prompt_embeddings(
+        self,
+        prompts: tuple[str, ...],
+    ) -> Optional[Any]:
+        """Restack per-text rows for ``prompts`` when every text is cached."""
+
+        if not prompts:
+            return None
+        if any(prompt not in self._prompt_embedding_by_text for prompt in prompts):
+            return None
+        rows = [self._prompt_embedding_by_text[prompt] for prompt in prompts]
+        return self._stack_prompt_embedding_rows(rows)
+
     def _activate_prompts(
         self,
         model: Any,
         prompts: tuple[str, ...],
-    ) -> tuple[bool, Optional[bool], float, float]:
+    ) -> tuple[bool, Optional[bool], float, float, Optional[str]]:
         """Install prompt classes, reusing public YOLOE text embeddings."""
 
         if self._active_prompts == prompts:
-            return False, None, 0.0, 0.0
+            return False, None, 0.0, 0.0, None
 
         cache_hit: Optional[bool] = None
+        cache_source: Optional[str] = None
         embedding_ms = 0.0
         embeddings = None
         get_text_pe = getattr(model, "get_text_pe", None)
         if get_text_pe is not None:
-            cache_hit = prompts in self._prompt_embedding_cache
-            if cache_hit:
+            if prompts in self._prompt_embedding_cache:
+                cache_hit = True
+                cache_source = "tuple"
                 embeddings = self._embedding_for_model(
                     model,
                     self._prompt_embedding_cache[prompts],
                 )
             else:
-                embedding_started = perf_counter()
-                embeddings = get_text_pe(list(prompts))
-                embedding_ms = (perf_counter() - embedding_started) * 1000.0
-                self._prompt_embedding_cache[prompts] = self._cache_embedding(
-                    embeddings
-                )
+                composed = self._compose_prompt_embeddings(prompts)
+                if composed is not None:
+                    cache_hit = True
+                    cache_source = "prompt_reuse"
+                    cached = self._cache_embedding(composed)
+                    self._prompt_embedding_cache[prompts] = cached
+                    embeddings = self._embedding_for_model(model, cached)
+                else:
+                    cache_hit = False
+                    cache_source = "miss"
+                    embedding_started = perf_counter()
+                    embeddings = get_text_pe(list(prompts))
+                    embedding_ms = (perf_counter() - embedding_started) * 1000.0
+                    cached = self._cache_embedding(embeddings)
+                    self._prompt_embedding_cache[prompts] = cached
+                    self._seed_prompt_embeddings(prompts, cached)
 
         set_classes_started = perf_counter()
         if embeddings is None:
@@ -423,7 +516,7 @@ class YOLOEVisionDetector:
             model.set_classes(list(prompts), embeddings)
         set_classes_ms = (perf_counter() - set_classes_started) * 1000.0
         self._active_prompts = prompts
-        return True, cache_hit, embedding_ms, set_classes_ms
+        return True, cache_hit, embedding_ms, set_classes_ms, cache_source
 
     def detect(
         self,
@@ -749,7 +842,9 @@ class YOLOEVisionDetector:
             # generated, so keep cold-cache activation beside the checkpoint.
             with _working_directory(self.model_path.resolve().parent):
                 activation = self._activate_prompts(model, preset.prompts)
-        prompt_changed, cache_hit, embedding_ms, set_classes_ms = activation
+        prompt_changed, cache_hit, embedding_ms, set_classes_ms, cache_source = (
+            activation
+        )
 
         started = perf_counter()
         results = model.predict(
@@ -769,15 +864,18 @@ class YOLOEVisionDetector:
             set_classes_ms=round(set_classes_ms, 3),
             predict_ms=round(predict_ms, 3),
             total_ms=round(embedding_ms + set_classes_ms + predict_ms, 3),
+            embedding_cache_source=cache_source,
         )
         self.last_timing = timing
         log = LOGGER.info if prompt_changed else LOGGER.debug
         log(
             "vision timing preset=%s prompt_changed=%s embedding_cache_hit=%s "
-            "embedding_ms=%.3f set_classes_ms=%.3f predict_ms=%.3f total_ms=%.3f",
+            "embedding_cache_source=%s embedding_ms=%.3f set_classes_ms=%.3f "
+            "predict_ms=%.3f total_ms=%.3f",
             timing.preset_name,
             timing.prompt_changed,
             timing.embedding_cache_hit,
+            timing.embedding_cache_source,
             timing.embedding_ms,
             timing.set_classes_ms,
             timing.predict_ms,
