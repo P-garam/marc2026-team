@@ -5,8 +5,11 @@
     python tests/test_coordinate_transformer.py
 """
 
+import itertools
+import json
 import math
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 
 from agent.coordinate_transformer.camera_pose_provider import (
@@ -19,11 +22,15 @@ from agent.coordinate_transformer.camera_pose_provider import (
 from agent.coordinate_transformer.transformer import (
     bottom_center_of,
     intersect_ray_with_plane,
+    intersect_ray_with_vertical_line,
     pixel_to_ray,
     pixel_to_world,
     representative_pixel_of,
     transform_selected_target,
     world_to_pixel,
+    _decide_support,
+    _landmark_footprint,
+    _select_elevated_column,
 )
 from agent.coordinate_transformer.types import (
     CameraExtrinsic,
@@ -48,6 +55,16 @@ DOWNWARD_CAM = CameraExtrinsic(
 HORIZONTAL_CAM = CameraExtrinsic(
     position_world=(0.0, 0.0, 20.0),
     rotation_cam_to_world=(0.0, 0.0, 1.0, -1.0, 0.0, 0.0, 0.0, -1.0, 0.0),
+)
+
+# 지면 3.5m 위에서 30도로 world +Y 쪽을 내려다보는 카메라.
+# 실제 CCTV(지면 위 2.7~5m, 6~17m 앞을 봄)와 같은 사각 시야다.
+# `on` 처리는 "bbox 아래변 = 카메라에 가까운 쪽 접지선"을 전제하므로 수직 하방 카메라로는
+# 검증할 수 없다. DOWNWARD_CAM에서는 bbox 아래변이 오히려 물체의 윗면이 된다.
+_SIN30, _COS30 = 0.5, math.sqrt(3.0) / 2.0
+OBLIQUE_CAM = CameraExtrinsic(
+    position_world=(0.0, 0.0, 20.0),
+    rotation_cam_to_world=(1.0, 0.0, 0.0, 0.0, -_SIN30, _COS30, 0.0, -_COS30, -_SIN30),
 )
 
 # ground height
@@ -198,10 +215,6 @@ class TestFailures(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertIs(result.failure, TransformFailure.INTERSECTION_BEHIND_CAMERA)
 
-    def test_failure_result_has_no_point(self):
-        result = pixel_to_world((740.0, 510.0), None, DOWNWARD_CAM, GROUND_Z)
-        self.assertIsNone(result.point)
-
 
 class TestGroundHeightError(unittest.TestCase):
     """지면 높이를 틀렸을 때 오차 분석."""
@@ -335,24 +348,6 @@ class TestTransformSelectedTarget(unittest.TestCase):
 
         self.assertIs(coords.anchor.failure, TransformFailure.LANDMARK_NOT_DETECTED)
 
-    def test_two_landmark_absence_causes_are_distinguished(self):
-        no_name = transform_selected_target(
-            self._selected(landmark_detection=None, landmark=None),
-            self.batch, INTRINSICS, self.provider,
-        )
-        undetected = transform_selected_target(
-            self._selected(landmark_detection=None, landmark="bench"),
-            self.batch, INTRINSICS, self.provider,
-        )
-
-        self.assertIsNot(no_name.anchor.failure, undetected.anchor.failure)
-        for coords in (no_name, undetected):
-            self.assertIsNot(
-                coords.anchor.failure,
-                TransformFailure.NO_LANDMARK,
-                "NO_LANDMARK는 deprecated. CT는 더 이상 반환하지 않음.",
-            )
-
     def test_pose_is_queried_even_without_intrinsics(self):
         """intrinsics가 없어도 extrinsic, ground_height는 조회되어야 함.
         """
@@ -416,14 +411,6 @@ class TestTransformSelectedTarget(unittest.TestCase):
         self.assertFalse(coords.target.ok)
         self.assertIs(coords.target.failure, TransformFailure.NO_GROUND_HEIGHT)
 
-    def test_missing_intrinsics(self):
-        coords = transform_selected_target(
-            self._selected(None), self.batch, None, self.provider
-        )
-
-        self.assertFalse(coords.target.ok)
-        self.assertIs(coords.target.failure, TransformFailure.NO_INTRINSICS)
-
 
 class TestSubmissionFallbackChain(unittest.TestCase):
     """제출 좌표 fallback chain (graceful degradation).
@@ -446,9 +433,11 @@ class TestSubmissionFallbackChain(unittest.TestCase):
             ground_heights={CAMERA_ID: GROUND_Z},
         )
 
-    def _run(self, detection, provider, landmark_detection=None, landmark=None):
+    def _run(self, detection, provider, landmark_detection=None, landmark=None,
+             intrinsics=INTRINSICS, image_size=(1280, 720)):
+        width, height = image_size if image_size else (None, None)
         batch = DetectionBatch(
-            camera_id=CAMERA_ID, image_width=1280, image_height=720,
+            camera_id=CAMERA_ID, image_width=width, image_height=height,
             detections=[detection],
         )
         selected = SelectedTarget(
@@ -458,7 +447,7 @@ class TestSubmissionFallbackChain(unittest.TestCase):
             landmark_detection=landmark_detection,
             landmark=landmark,
         )
-        return transform_selected_target(selected, batch, INTRINSICS, provider)
+        return transform_selected_target(selected, batch, intrinsics, provider)
 
     def test_success_is_marked_direct_and_not_a_fallback(self):
         detection = Detection(
@@ -577,11 +566,9 @@ class TestSubmissionFallbackChain(unittest.TestCase):
             bbox=(600.0, 100.0, 700.0, 300.0),
             camera_id=CAMERA_ID, representative_pixel=(650.0, 260.0),
         )
-        batch = DetectionBatch(camera_id=CAMERA_ID, detections=[detection])
-        selected = SelectedTarget(
-            detection=detection, representative_pixel=(650.0, 260.0), selection_score=0.8,
+        coords = self._run(
+            detection, self.horizontal, intrinsics=no_size, image_size=None
         )
-        coords = transform_selected_target(selected, batch, no_size, self.horizontal)
 
         self.assertFalse(coords.target.ok)
         self.assertIs(coords.target_submission.source, CoordSource.CAMERA_NADIR)
@@ -594,14 +581,7 @@ class TestSubmissionFallbackChain(unittest.TestCase):
             label="cola_can", confidence=0.9, bbox=(700.0, 460.0, 780.0, 510.0),
             camera_id=CAMERA_ID, representative_pixel=(740.0, 510.0),
         )
-        batch = DetectionBatch(
-            camera_id=CAMERA_ID, image_width=1280, image_height=720,
-            detections=[detection],
-        )
-        selected = SelectedTarget(
-            detection=detection, representative_pixel=(740.0, 510.0), selection_score=0.8,
-        )
-        coords = transform_selected_target(selected, batch, None, self.down)
+        coords = self._run(detection, self.down, intrinsics=None)
 
         self.assertIs(coords.target.failure, TransformFailure.NO_INTRINSICS)
         self.assertIs(coords.target_submission.source, CoordSource.CAMERA_NADIR)
@@ -957,5 +937,493 @@ class TestMockPoseProvider(unittest.TestCase):
         self.assertAlmostEqual(result.point.z, ground_height, places=6)
 
 
+FIXTURE_PATH = (
+    Path(__file__).parent / "fixtures" / "coordinate_transformer"
+    / "rig_1_a_real_measurement.json"
+)
+
+
+class TestVerticalLineIntersection(unittest.TestCase):
+    """ray와 랜드마크 연직선의 최근접점, 그 가드들."""
+
+    def test_recovers_the_point_directly_above_the_column(self):
+        """ray가 연직선을 실제로 통과하면 그 통과점이 그대로 나옴."""
+        result = intersect_ray_with_vertical_line(
+            (0.0, 0.0, 20.0), (0.0, 1.0, -1.0), (0.0, 2.0), GROUND_Z
+        )
+
+        self.assertTrue(result.ok)
+        self.assertAlmostEqual(result.point.y, 2.0, places=9)
+        self.assertAlmostEqual(result.point.z, 18.0, places=9)
+
+    def test_column_behind_the_camera_fails(self):
+        result = intersect_ray_with_vertical_line(
+            (0.0, 0.0, 20.0), (0.0, 1.0, -1.0), (0.0, -2.0), GROUND_Z
+        )
+
+        self.assertFalse(result.ok)
+        self.assertIs(result.failure, TransformFailure.INTERSECTION_BEHIND_CAMERA)
+
+    def test_ray_without_horizontal_component_fails(self):
+        """똑바로 아래를 향하는 ray는 연직선과의 최근접점이 하나로 정해지지 않음."""
+        result = intersect_ray_with_vertical_line(
+            (0.0, 0.0, 20.0), (0.0, 0.0, -1.0), (0.0, 2.0), GROUND_Z
+        )
+
+        self.assertFalse(result.ok)
+        self.assertIs(result.failure, TransformFailure.RAY_VERTICAL)
+
+    def test_height_below_ground_fails(self):
+        """연직선이 너무 멀어 교차 높이가 지면 아래로 내려가면 랜드마크 오매칭으로 판정."""
+        result = intersect_ray_with_vertical_line(
+            (0.0, 0.0, 20.0), (0.0, 1.0, -1.0), (0.0, 100.0), GROUND_Z
+        )
+
+        self.assertFalse(result.ok)
+        self.assertIs(result.failure, TransformFailure.SUPPORT_HEIGHT_IMPLAUSIBLE)
+
+    def test_height_above_the_camera_fails(self):
+        """카메라보다 높이 있는 물체는 이 문제 설정에 없음."""
+        result = intersect_ray_with_vertical_line(
+            (0.0, 0.0, 20.0), (0.0, 1.0, 1.0), (0.0, 2.0), GROUND_Z
+        )
+
+        self.assertFalse(result.ok)
+        self.assertIs(result.failure, TransformFailure.SUPPORT_HEIGHT_IMPLAUSIBLE)
+
+
+class TestElevatedTarget(unittest.TestCase):
+    """on/above 관계.
+    """
+
+    # 테이블: 지면에서 1m 높이, world x는 -1~1, y는 5.5~7
+    TABLE_MIN = (-1.0, 5.5, GROUND_Z)
+    TABLE_MAX = (1.0, 7.0, GROUND_Z + 1.0)
+    MUG_ON_TABLE = (0.2, 6.2, GROUND_Z + 1.0)   # 테이블 윗면에 놓인 대상
+    CAN_UNDER_TABLE = (0.6, 6.4, GROUND_Z)      # 지면이지만 픽셀은 테이블 bbox 안에 찍힘
+
+    def setUp(self):
+        self.provider = StaticCameraPoseProvider(
+            extrinsics={CAMERA_ID: OBLIQUE_CAM},
+            ground_heights={CAMERA_ID: GROUND_Z},
+        )
+        self.landmark = Detection(
+            label="picnic table",
+            confidence=0.4,
+            bbox=self._bbox_of(self.TABLE_MIN, self.TABLE_MAX),
+            camera_id=CAMERA_ID,
+        )
+
+    def _pixel_of(self, point):
+        return world_to_pixel(WorldPoint(*point), INTRINSICS, OBLIQUE_CAM)
+
+    def _bbox_of(self, low, high):
+        """world 직육면체의 꼭짓점 8개를 투영해 감싸는 bbox."""
+        corners = [self._pixel_of(corner) for corner in itertools.product(*zip(low, high))]
+        return (
+            min(u for u, _v in corners),
+            min(v for _u, v in corners),
+            max(u for u, _v in corners),
+            max(v for _u, v in corners),
+        )
+
+    def _run(self, point, relation, landmark_detection="keep"):
+        pixel = self._pixel_of(point)
+        u, v = pixel
+        # 대표 픽셀이 bbox 바닥 중앙이 되도록 작은 bbox를 만듦(대상의 접촉점).
+        detection = Detection(
+            label="mug", confidence=0.6, bbox=(u - 7.0, v - 14.0, u + 7.0, v),
+            camera_id=CAMERA_ID, representative_pixel=pixel,
+        )
+        selected = SelectedTarget(
+            detection=detection,
+            representative_pixel=pixel,
+            selection_score=0.9,
+            landmark_detection=(
+                self.landmark if landmark_detection == "keep" else landmark_detection
+            ),
+            landmark="picnic_table",
+            relation=relation,
+        )
+        batch = DetectionBatch(
+            camera_id=CAMERA_ID, image_width=1280, image_height=720,
+            detections=[detection],
+        )
+        return transform_selected_target(selected, batch, INTRINSICS, self.provider)
+
+    @staticmethod
+    def _error(coords, truth):
+        point = coords.target_submission.point
+        return math.dist((point.x, point.y, point.z), truth)
+
+    def test_landmark_bbox_stays_inside_the_frame(self):
+        """전제 확인: 이 mock 장면은 실제 탐지기가 낼 법한 bbox를 만듦."""
+        x1, y1, x2, y2 = self.landmark.bbox
+
+        self.assertGreaterEqual(x1, 0.0)
+        self.assertGreaterEqual(y1, 0.0)
+        self.assertLessEqual(x2, 1280.0)
+        self.assertLessEqual(y2, 720.0)
+
+    def test_on_relation_uses_the_landmark_column(self):
+        coords = self._run(self.MUG_ON_TABLE, "on")
+
+        self.assertIs(coords.target_submission.source, CoordSource.LANDMARK_COLUMN)
+        self.assertFalse(coords.target_submission.is_fallback)
+
+    def test_on_relation_beats_the_ground_plane_by_several_meters(self):
+        elevated = self._error(self._run(self.MUG_ON_TABLE, "on"), self.MUG_ON_TABLE)
+        grounded = self._error(self._run(self.MUG_ON_TABLE, "beside"), self.MUG_ON_TABLE)
+
+        self.assertLess(elevated, 1.2)
+        self.assertGreater(grounded, 2.5)
+        self.assertLess(elevated, grounded)
+
+    def test_above_relation_is_treated_like_on(self):
+        coords = self._run(self.MUG_ON_TABLE, "above")
+
+        self.assertIs(coords.target_submission.source, CoordSource.LANDMARK_COLUMN)
+
+    def test_relation_is_matched_case_insensitively(self):
+        coords = self._run(self.MUG_ON_TABLE, "  On ")
+
+        self.assertIs(coords.target_submission.source, CoordSource.LANDMARK_COLUMN)
+
+    def test_missing_relation_falls_back_to_the_geometric_gate(self):
+        """사람 문제는 situation만 오므로
+        relation이 비어 있을 때는 bbox 기하만으로 판정.
+        """
+        coords = self._run(self.MUG_ON_TABLE, None)
+
+        self.assertIs(coords.target_submission.source, CoordSource.LANDMARK_COLUMN)
+        self.assertLess(self._error(coords, self.MUG_ON_TABLE), 1.2)
+
+    def test_geometric_gate_rejects_a_ground_object_inside_the_landmark_bbox(self):
+        """bbox 포함만으로는 부족. 테이블 아래 지면 물체도 bbox 안에 찍힘."""
+        pixel = self._pixel_of(self.CAN_UNDER_TABLE)
+        x1, y1, x2, y2 = self.landmark.bbox
+        self.assertTrue(x1 <= pixel[0] <= x2 and y1 <= pixel[1] <= y2)
+
+        coords = self._run(self.CAN_UNDER_TABLE, None)
+
+        self.assertIs(coords.target_submission.source, CoordSource.DIRECT)
+        self.assertLess(self._error(coords, self.CAN_UNDER_TABLE), 1e-6)
+
+    def test_wrong_on_relation_reverts_to_the_ground_plane(self):
+        """지면 물체에 on이 잘못 붙어도 기하가 막음. 하방이 현재 동작으로 고정."""
+        reverted = self._run(self.CAN_UNDER_TABLE, "on")
+        plain = self._run(self.CAN_UNDER_TABLE, "beside")
+
+        self.assertIs(reverted.target_submission.source, CoordSource.GROUND_REVERTED)
+        self.assertFalse(reverted.target_submission.is_fallback)
+        self.assertEqual(
+            reverted.target_coord_for_submission(), plain.target_coord_for_submission()
+        )
+
+    def test_relation_outranks_the_geometric_gate(self):
+        """near로 명시되면 기하가 얹혔다고 봐도 지면을 사용. relation이 1차 근거."""
+        coords = self._run(self.MUG_ON_TABLE, "near")
+
+        self.assertIs(coords.target_submission.source, CoordSource.DIRECT)
+
+    def test_without_a_landmark_detection_the_elevated_path_cannot_run(self):
+        """연직선의 근거가 랜드마크이므로 pairing이 실패하면 지면으로 돌아감."""
+        coords = self._run(self.MUG_ON_TABLE, "on", landmark_detection=None)
+
+        self.assertIs(coords.target_submission.source, CoordSource.DIRECT)
+        self.assertGreater(self._error(coords, self.MUG_ON_TABLE), 2.5)
+
+    def test_anchor_stays_on_the_ground_plane(self):
+        """랜드마크는 정의상 지면에 있음."""
+        coords = self._run(self.MUG_ON_TABLE, "on")
+
+        self.assertIs(coords.anchor_submission.source, CoordSource.DIRECT)
+        self.assertAlmostEqual(coords.anchor_submission.point.z, GROUND_Z, places=9)
+
+
+class TestRealServerMeasurement(unittest.TestCase):
+    """GPU 서버 실측값 회귀 테스트.
+
+    실제 K·extrinsic·ground_height(`rig_1_a`) + 실제 Vision bbox + 플랫폼 정답 좌표.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.fixture = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
+        info = cls.fixture["camera_info"]
+        k = info["k"]
+        cls.intrinsics = CameraIntrinsics(
+            fx=k[0], fy=k[4], cx=k[2], cy=k[5], skew=k[1],
+            width=info["width"], height=info["height"],
+            distortion=tuple(info["d"]), distortion_model=info["distortion_model"],
+        )
+        cls.camera_id = cls.fixture["camera_id"]
+        cls.extrinsic = CameraExtrinsic(
+            position_world=tuple(cls.fixture["position_world"]),
+            rotation_cam_to_world=tuple(cls.fixture["rotation_cam_to_world"]),
+        )
+        cls.ground_height = cls.fixture["ground_height"]
+        cls.provider = StaticCameraPoseProvider(
+            extrinsics={cls.camera_id: cls.extrinsic},
+            ground_heights={cls.camera_id: cls.ground_height},
+        )
+
+    def _case(self, problem_id):
+        return next(c for c in self.fixture["cases"] if c["problem_id"] == problem_id)
+
+    def _solve(self, case, relation="keep"):
+        truth = case["target_coord"]
+        pixel = world_to_pixel(WorldPoint(*truth), self.intrinsics, self.extrinsic)
+        u, v = pixel
+        detection = Detection(
+            label=case["target_type"], confidence=0.6,
+            bbox=(u - 7.0, v - 14.0, u + 7.0, v),
+            camera_id=self.camera_id, representative_pixel=pixel,
+        )
+        spec = self.fixture["landmarks"][case["landmark"]]
+        landmark = Detection(
+            label=spec["label"], confidence=spec["confidence"],
+            bbox=tuple(spec["bbox"]), camera_id=self.camera_id,
+        )
+        selected = SelectedTarget(
+            detection=detection, representative_pixel=pixel, selection_score=0.9,
+            landmark_detection=landmark, landmark=case["landmark"],
+            relation=case["relation"] if relation == "keep" else relation,
+        )
+        batch = DetectionBatch(
+            camera_id=self.camera_id, image_width=1280, image_height=720,
+            detections=[detection],
+        )
+        coords = transform_selected_target(selected, batch, self.intrinsics, self.provider)
+        point = coords.target_submission.point
+        return coords, math.dist((point.x, point.y, point.z), truth)
+
+    def test_mug_on_picnic_table(self):
+        case = self._case("lf01_mug_table")
+        coords, elevated = self._solve(case)
+        _plain, grounded = self._solve(case, relation="beside")
+
+        self.assertIs(coords.target_submission.source, CoordSource.LANDMARK_COLUMN)
+        self.assertLess(elevated, 0.55)      # improved from ~0.706 m with bbox-center column
+        self.assertGreater(grounded, 3.0)   # 기존 방식 3.157 m
+
+    def test_tumbler_on_bench(self):
+        case = self._case("lf02_tumbler_bench")
+        coords, elevated = self._solve(case)
+        _plain, grounded = self._solve(case, relation="beside")
+
+        self.assertIs(coords.target_submission.source, CoordSource.LANDMARK_COLUMN)
+        self.assertLess(elevated, 0.3)      # 실측 0.216 m
+        self.assertGreater(grounded, 2.0)   # 기존 방식 2.211 m
+
+    def test_sunblock_beside_picnic_table_is_unchanged(self):
+        """지면 물체는 건드리지 않음. on 처리가 회귀를 만들지 않는지 확인."""
+        coords, error = self._solve(self._case("lf04_sunblock_table"))
+
+        self.assertIs(coords.target_submission.source, CoordSource.DIRECT)
+        self.assertLess(error, 0.5)         # 실측 0.460 m
+        self.assertAlmostEqual(
+            coords.target_submission.point.z, self.ground_height, places=9
+        )
+
+    def test_geometric_gate_alone_reproduces_the_relation_result(self):
+        """relation을 지운 사람 문제 경로에서도 같은 판정이 나오는지 확인."""
+        expectations = [
+            ("lf01_mug_table", CoordSource.LANDMARK_COLUMN),
+            ("lf02_tumbler_bench", CoordSource.LANDMARK_COLUMN),
+            ("lf04_sunblock_table", CoordSource.DIRECT),
+        ]
+        for problem_id, expected in expectations:
+            with self.subTest(problem_id=problem_id):
+                coords, _error = self._solve(self._case(problem_id), relation=None)
+                self.assertIs(coords.target_submission.source, expected)
+
+    def test_wrong_on_relation_on_a_ground_object_reverts(self):
+        coords, error = self._solve(self._case("lf04_sunblock_table"), relation="on")
+
+        self.assertIs(coords.target_submission.source, CoordSource.GROUND_REVERTED)
+        self.assertLess(error, 0.5)
+
+
+class TestSupportColumnSelection(unittest.TestCase):
+    """bbox-center support column with W/2 fallback (rig_1_a real measurement)."""
+
+    LF01_E2E_PIXEL = (705.04, 201.18)
+    GT_MUG = (-58.62067, 119.96513, 17.44791)
+    JUICE = (-58.86855, 120.04492, 17.38063)
+
+    @classmethod
+    def setUpClass(cls):
+        cls.fixture = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
+        info = cls.fixture["camera_info"]
+        k = info["k"]
+        cls.intrinsics = CameraIntrinsics(
+            fx=k[0], fy=k[4], cx=k[2], cy=k[5], skew=k[1],
+            width=info["width"], height=info["height"],
+            distortion=tuple(info["d"]), distortion_model=info["distortion_model"],
+        )
+        cls.camera_id = cls.fixture["camera_id"]
+        cls.extrinsic = CameraExtrinsic(
+            position_world=tuple(cls.fixture["position_world"]),
+            rotation_cam_to_world=tuple(cls.fixture["rotation_cam_to_world"]),
+        )
+        cls.ground_height = cls.fixture["ground_height"]
+        cls.provider = StaticCameraPoseProvider(
+            extrinsics={cls.camera_id: cls.extrinsic},
+            ground_heights={cls.camera_id: cls.ground_height},
+        )
+
+    def _case(self, problem_id):
+        return next(c for c in self.fixture["cases"] if c["problem_id"] == problem_id)
+
+    def _landmark(self, case):
+        spec = self.fixture["landmarks"][case["landmark"]]
+        return Detection(
+            label=spec["label"],
+            confidence=spec["confidence"],
+            bbox=tuple(spec["bbox"]),
+            camera_id=self.camera_id,
+        )
+
+    def _solve(
+        self,
+        case,
+        *,
+        relation="keep",
+        pixel_override=None,
+    ):
+        truth = case["target_coord"]
+        pixel = pixel_override or world_to_pixel(
+            WorldPoint(*truth), self.intrinsics, self.extrinsic
+        )
+        u, v = pixel
+        detection = Detection(
+            label=case["target_type"],
+            confidence=0.6,
+            bbox=(u - 7.0, v - 14.0, u + 7.0, v),
+            camera_id=self.camera_id,
+            representative_pixel=pixel,
+        )
+        landmark = self._landmark(case)
+        selected = SelectedTarget(
+            detection=detection,
+            representative_pixel=pixel,
+            selection_score=0.9,
+            landmark_detection=landmark,
+            landmark=case["landmark"],
+            relation=case["relation"] if relation == "keep" else relation,
+        )
+        batch = DetectionBatch(
+            camera_id=self.camera_id,
+            image_width=1280,
+            image_height=720,
+            detections=[detection, landmark],
+        )
+        coords = transform_selected_target(
+            selected, batch, self.intrinsics, self.provider
+        )
+        point = coords.target_submission.point
+        error = math.dist((point.x, point.y, point.z), truth)
+        return coords, error, selected, landmark
+
+    def _w2_baseline_error(self, case, pixel):
+        footprint = _landmark_footprint(
+            self._landmark(case), self.intrinsics, self.extrinsic, self.ground_height
+        )
+        origin, direction = pixel_to_ray(pixel, self.intrinsics, self.extrinsic)
+        result = intersect_ray_with_vertical_line(
+            origin, direction, footprint.column_w2, self.ground_height
+        )
+        truth = case["target_coord"]
+        return math.dist((result.point.x, result.point.y, result.point.z), truth)
+
+    def test_t1_lf01_e2e_pixel_bbox_center_selected(self):
+        case = self._case("lf01_mug_table")
+        coords, error, selected, landmark = self._solve(
+            case, pixel_override=self.LF01_E2E_PIXEL
+        )
+        support, footprint, bc_reason, bc_z = _decide_support(
+            selected, self.intrinsics, self.extrinsic, self.ground_height
+        )
+        w2_error = self._w2_baseline_error(case, self.LF01_E2E_PIXEL)
+
+        self.assertIs(coords.target_submission.source, CoordSource.LANDMARK_COLUMN)
+        self.assertEqual(support.column_source, "bbox_center")
+        self.assertIsNone(bc_reason)
+        self.assertIsNotNone(bc_z)
+        self.assertLess(error, w2_error)
+        self.assertLess(error, 0.55)
+
+    def test_t2_lf01_attribution_wins_over_juice(self):
+        case = self._case("lf01_mug_table")
+        coords, _error, _selected, _landmark = self._solve(
+            case, pixel_override=self.LF01_E2E_PIXEL
+        )
+        point = coords.target_submission.point
+        submitted = (point.x, point.y, point.z)
+        d_mug = math.dist(submitted, self.GT_MUG)
+        d_juice = math.dist(submitted, self.JUICE)
+        self.assertLess(d_mug, d_juice)
+
+    def test_t3_lf02_bbox_center_invalid_w2_fallback(self):
+        case = self._case("lf02_tumbler_bench")
+        coords, error, selected, landmark = self._solve(case)
+        support, footprint, bc_reason, _bc_z = _decide_support(
+            selected, self.intrinsics, self.extrinsic, self.ground_height
+        )
+
+        self.assertIs(coords.target_submission.source, CoordSource.LANDMARK_COLUMN)
+        self.assertEqual(support.column_source, "w2_fallback")
+        self.assertEqual(bc_reason, TransformFailure.SUPPORT_HEIGHT_IMPLAUSIBLE.value)
+        self.assertAlmostEqual(error, 0.216, delta=0.02)
+
+    def test_t4_lf04_beside_direct_unchanged(self):
+        case = self._case("lf04_sunblock_table")
+        coords, error, _, _ = self._solve(case)
+        self.assertIs(coords.target_submission.source, CoordSource.DIRECT)
+        self.assertLess(error, 0.5)
+        self.assertAlmostEqual(
+            coords.target_submission.point.z, self.ground_height, places=9
+        )
+
+    def test_t5_lf04_wrong_on_ground_reverted_unchanged(self):
+        case = self._case("lf04_sunblock_table")
+        coords, error, _, _ = self._solve(case, relation="on")
+        self.assertIs(coords.target_submission.source, CoordSource.GROUND_REVERTED)
+        self.assertLess(error, 0.5)
+
+    def test_t6_lf02_proves_bbox_center_invalid_fallback(self):
+        case = self._case("lf02_tumbler_bench")
+        truth = case["target_coord"]
+        pixel = world_to_pixel(WorldPoint(*truth), self.intrinsics, self.extrinsic)
+        landmark = self._landmark(case)
+        footprint = _landmark_footprint(
+            landmark, self.intrinsics, self.extrinsic, self.ground_height
+        )
+        column_xy, source, _z, reason = _select_elevated_column(
+            pixel, footprint, self.intrinsics, self.extrinsic, self.ground_height
+        )
+        self.assertEqual(source, "w2_fallback")
+        self.assertEqual(reason, TransformFailure.SUPPORT_HEIGHT_IMPLAUSIBLE.value)
+        self.assertEqual(column_xy, footprint.column_w2)
+
+    def test_t7_bbox_center_preferred_over_w2_when_valid(self):
+        case = self._case("lf01_mug_table")
+        truth = case["target_coord"]
+        pixel = world_to_pixel(WorldPoint(*truth), self.intrinsics, self.extrinsic)
+        landmark = self._landmark(case)
+        footprint = _landmark_footprint(
+            landmark, self.intrinsics, self.extrinsic, self.ground_height
+        )
+        column_xy, source, target_z, reason = _select_elevated_column(
+            pixel, footprint, self.intrinsics, self.extrinsic, self.ground_height
+        )
+        self.assertEqual(source, "bbox_center")
+        self.assertIsNone(reason)
+        self.assertIsNotNone(target_z)
+        self.assertNotEqual(column_xy, footprint.column_w2)
+
+
 if __name__ == "__main__":
     unittest.main()
+

@@ -1,0 +1,102 @@
+{
+  "_source": "연습 시나리오 marc2026_chungmu",
+  "_note": "런타임 가정이 아니라 회귀 테스트 데이터다.",
+  "camera_id": "rig_1_a",
+  "camera_info": {
+    "width": 1280,
+    "height": 720,
+    "k": [
+      1142.857142857143,
+      0.0,
+      640.0,
+      0.0,
+      1142.857142857143,
+      360.0,
+      0.0,
+      0.0,
+      1.0
+    ],
+    "d": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    "distortion_model": "plumb_bob"
+  },
+  "position_world": [
+    -58.47797393798828,
+    127.48975372314453,
+    19.546039581298828
+  ],
+  "rotation_cam_to_world": [
+    -0.9992367877413475,
+    -0.015889154685672226,
+    0.03568440538567793,
+    -0.039062027880622616,
+    0.40642207416064535,
+    -0.912850072910559,
+    1.4859612665063526e-06,
+    -0.9135472797826799,
+    -0.4067325504547905
+  ],
+  "ground_height": 16.600000381469727,
+  "landmarks": {
+    "picnic_table": {
+      "label": "picnic table",
+      "bbox": [
+        542.9799,
+        156.5106,
+        892.291,
+        415.8479
+      ],
+      "confidence": 0.3808
+    },
+    "bench": {
+      "label": "bench",
+      "bbox": [
+        109.3358,
+        32.5919,
+        228.1237,
+        119.4771
+      ],
+      "confidence": 0.2406
+    }
+  },
+  "cases": [
+    {
+      "problem_id": "lf01_mug_table",
+      "target_type": "mug",
+      "relation": "on",
+      "landmark": "picnic_table",
+      "target_coord": [
+        -58.62067,
+        119.96513,
+        17.44791
+      ]
+    },
+    {
+      "problem_id": "lf02_tumbler_bench",
+      "target_type": "tumbler",
+      "relation": "on",
+      "landmark": "bench",
+      "target_coord": [
+        -52.53309,
+        113.348,
+        16.9666
+      ]
+    },
+    {
+      "problem_id": "lf04_sunblock_table",
+      "target_type": "sunblock",
+      "relation": "beside",
+      "landmark": "picnic_table",
+      "target_coord": [
+        -57.85455,
+        120.84178,
+        16.40427
+      ]
+    }
+  ]
+}

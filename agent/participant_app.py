@@ -1,16 +1,110 @@
-"""Entry point (planned) for the team's Stage 1 participant application.
+"""Team Stage 1 participant application for MARC R02 runtime.
 
-This module is intended to become the team's own equivalent of
-`demo/participant_app.py`, once the individual modules below are
-implemented and the team has agreed on their interfaces:
+Replaces the demo ``MockVLAGrounding`` path with the real team pipeline:
 
-    - agent/command_parser
-    - agent/vision_detector
-    - agent/target_selector
-    - agent/coordinate_transformer
-    - agent/result_builder
+Mission → Parser → Lightweight Vision → select_camera → Precise Vision
+→ select_target → CT runtime provider → Result Builder → submit_grounding
 
-TODO: not implemented yet. For now, the official runnable reference
-remains `demo/participant_app.py` (untouched, official baseline flow).
-This file intentionally does not import or wire anything yet.
+Official ``demo/participant_app.py`` is left untouched as the baseline reference.
 """
+
+from __future__ import annotations
+
+import logging
+import sys
+
+from marc_sdk import MARCClient
+
+from agent.result_builder import ResultBuildError
+from agent.stage1_runtime import Stage1RuntimePipeline
+
+log = logging.getLogger("agent.participant_app")
+
+
+class Stage1Participant:
+    """SDK participant that runs the team's Stage 1 grounding pipeline."""
+
+    def __init__(self) -> None:
+        self.client = MARCClient.from_env()
+        self.pipeline: Stage1RuntimePipeline | None = None
+        self._register_handlers()
+
+    def _register_handlers(self) -> None:
+        self.client.on_mission(self._on_mission)
+        self.client.on_score(self._on_score)
+        self.client.on_state_change(self._on_state_change)
+        self.client.on_time_expired(self._on_time_expired)
+
+    def _ensure_pipeline(self) -> Stage1RuntimePipeline:
+        if self.pipeline is None:
+            # Node / TF listener require an active MARCClient connection.
+            self.pipeline = Stage1RuntimePipeline.from_connected_client(self.client)
+            log.info("Stage1RuntimePipeline ready (runtime pose provider attached)")
+        return self.pipeline
+
+    def _on_mission(self, mission) -> None:
+        log.info(
+            "[Stage1] round %s/%s command=%r",
+            mission.round,
+            mission.total_rounds,
+            mission.voice_command,
+        )
+        if not self.client.ensure_fresh_session():
+            log.error(
+                "[Stage1] session refresh failed; "
+                "mission processing cannot safely submit"
+            )
+            return
+        pipeline = self._ensure_pipeline()
+        try:
+            result = pipeline.run_mission(mission, self.client)
+        except ResultBuildError as exc:
+            log.error(
+                "[Stage1] grounding failed (%s): %s — not submitting",
+                exc.which,
+                exc,
+            )
+            return
+        except Exception:
+            log.exception("[Stage1] unexpected pipeline failure — not submitting")
+            return
+
+        seq = self.client.submit_grounding(result)
+        log.info(
+            "[Stage1] submitted grounding seq=%s camera_id=%s target_type=%s",
+            seq,
+            result.camera_id,
+            result.target_type,
+        )
+
+    def _on_score(self, score) -> None:
+        log.info("[SCORE] %s", score)
+
+    def _on_state_change(self, old, new) -> None:
+        log.info("[STATE] %s -> %s", old, new)
+
+    def _on_time_expired(self, which) -> None:
+        log.info("[TIME] expired: %s", which)
+
+    def run(self) -> None:
+        if not self.client.connect():
+            raise SystemExit(
+                "Registration failed — check the runtime and MARC_TOKEN "
+                "(token value is not logged)."
+            )
+        # Build pipeline after connect so TF listener can attach to client.node.
+        self._ensure_pipeline()
+        self.client.run()
+
+
+def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="[%(asctime)s] %(name)s %(levelname)s: %(message)s",
+        datefmt="%H:%M:%S",
+    )
+    Stage1Participant().run()
+
+
+if __name__ == "__main__":
+    main()

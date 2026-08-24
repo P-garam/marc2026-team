@@ -121,6 +121,34 @@ class TestCommandParser(unittest.TestCase):
         result = CommandParser.parse(cmd)
         self.assertEqual(result.target, "unknown")
 
+    def test_no_person_false_positive(self):
+        """Verify that '자' in Korean words like '자판기' does not trigger 'person'."""
+        cmd = "자판기 근처에 있는 콜라캔을 찾아라"
+        result = CommandParser.parse(cmd)
+        self.assertEqual(result.target, "cola_can")
+        self.assertEqual(result.landmark, "vending_machine")
+
+    def test_around_relation_no_overlap(self):
+        """Verify that '주위에' triggers 'near' but not 'on' (위에)."""
+        cmd = "벤치 주위에 있는 사람"
+        result = CommandParser.parse(cmd)
+        self.assertEqual(result.relation, "near")
+
+    def test_multi_color_assignment(self):
+        """Verify that when multiple colors are present, they are assigned to target/landmark based on proximity."""
+        cmd = "파란색 벤치 오른쪽에 있는 빨간색 텀블러"
+        result = CommandParser.parse(cmd)
+        self.assertEqual(result.attributes.get("target_color"), "red")
+        self.assertEqual(result.attributes.get("landmark_color"), "blue")
+
+    def test_next_to_relation(self):
+        """Verify that 'next to' is mapped to 'near', not 'beside'."""
+        cmd = "Find the tumbler next to the bench"
+        result = CommandParser.parse(cmd)
+        self.assertEqual(result.target, "tumbler")
+        self.assertEqual(result.landmark, "bench")
+        self.assertEqual(result.relation, "near")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -73,6 +73,16 @@ QOS_IMAGE = QoSProfile(
     depth=1,
 )
 
+# Environment CCTV Image / CameraInfo only. Same history/depth as QOS_IMAGE, but
+# RELIABLE: Platform CCTV publishers are RELIABLE/VOLATILE and BEST_EFFORT
+# subscribers drop frames under Isaac/ROS2 load (E2E: 3/6 vs 6/6).
+QOS_CCTV = QoSProfile(
+    reliability=ReliabilityPolicy.RELIABLE,
+    durability=DurabilityPolicy.VOLATILE,
+    history=HistoryPolicy.KEEP_LAST,
+    depth=1,
+)
+
 
 # -- Robot camera 'which' -> topic suffix mapping --
 # Follows the namespace tree in the API Reference (base_camera/ and gripper_camera/).

@@ -128,11 +128,11 @@ class TransformFailure(Enum):
     INTERSECTION_BEHIND_CAMERA = "intersection_behind_camera"
     """교차점이 카메라 뒤에 있음. (픽셀이 위(하늘)를 가리킴)"""
 
-    NO_LANDMARK = "no_landmark"
-    """`SelectedTarget.landmark_detection`이 None이라 anchor를 계산할 수 없음.
+    RAY_VERTICAL = "ray_vertical"
+    """광선에 수평 성분이 없어 랜드마크 연직선과의 최근접점이 하나로 정해지지 않음."""
 
-    deprecated : CT는 이 값을 더 이상 반환하지 않음.
-    아래 `LANDMARK_NOT_REQUIRED` / `LANDMARK_NOT_DETECTED`로 대체됨.
+    SUPPORT_HEIGHT_IMPLAUSIBLE = "support_height_implausible"
+    """랜드마크 연직선과의 교차 높이가 지면~카메라 범위 밖임.
     """
 
     LANDMARK_NOT_REQUIRED = "landmark_not_required"
@@ -172,7 +172,15 @@ class CoordSource(Enum):
     """
 
     DIRECT = "direct"
-    """대표 픽셀 역투영 성공. fallback 아님."""
+    """대표 픽셀 역투영 성공. 지면 평면으로 깊이를 확정함. fallback 아님."""
+
+    LANDMARK_COLUMN = "landmark_column"
+    """대표 픽셀 역투영 성공. 단 지면 평면이 아니라 랜드마크 연직선으로 깊이를 확정함.
+    """
+
+    GROUND_REVERTED = "ground_reverted"
+    """연직선 경로를 시도했으나 가드에 걸려 지면 평면으로 되돌린 값.
+    """
 
     BBOX_BOTTOM = "bbox_bottom"
     """chain 진입 전 재시도 : 대표 픽셀이 실패해 bbox 바닥 중앙으로 다시 뽑은 값.
@@ -195,6 +203,12 @@ class CoordSource(Enum):
     """fallback level 4 : 만들 재료가 없음. `point`는 None."""
 
 
+DIRECT_SOURCES = frozenset(
+    {CoordSource.DIRECT, CoordSource.LANDMARK_COLUMN, CoordSource.GROUND_REVERTED}
+)
+"""대표 픽셀을 그대로 역투영해 얻은 출처."""
+
+
 @dataclass(frozen=True, kw_only=True)
 class SubmissionCoord:
     """실제로 제출할 좌표 하나와 그 출처.
@@ -205,7 +219,7 @@ class SubmissionCoord:
 
     @property
     def is_fallback(self) -> bool:
-        return self.source is not CoordSource.DIRECT
+        return self.source not in DIRECT_SOURCES
 
     def as_list(self) -> Optional[List[float]]:
         """제출용 [x, y, z] 낼 값이 없으면 None.
