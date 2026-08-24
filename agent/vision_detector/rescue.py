@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import os
 from typing import Optional
 
 from agent.schemas import normalize_label
@@ -23,8 +24,27 @@ MUG_RESCUE_PRESET = InferencePreset(
     label_aliases=(("red mug", "mug"),),
 )
 
+# Experiment-only targeted rescue for canonical mug (MARC_MUG_RESCUE_R01=1).
+# Not applied to lightweight, precise, or other targets.
+MUG_RESCUE_PRESET_R01 = InferencePreset(
+    name="mug-rescue-r01",
+    prompts=("small red mug",),
+    confidence=0.20,
+    image_size=1280,
+    label_aliases=(("small red mug", "mug"),),
+)
+
+_MUG_RESCUE_R01_ENV = "MARC_MUG_RESCUE_R01"
+
 _TARGET_RESCUE_IMAGE_SIZE = 1280
 _TARGET_RESCUE_CONFIDENCE = 0.25
+
+
+def _mug_rescue_r01_enabled() -> bool:
+    raw = os.environ.get(_MUG_RESCUE_R01_ENV, "")
+    if raw is None:
+        return False
+    return str(raw).strip().lower() in {"1", "true", "yes", "on"}
 
 
 def target_rescue_preset(target: str) -> InferencePreset:
@@ -33,6 +53,8 @@ def target_rescue_preset(target: str) -> InferencePreset:
     if not canonical:
         raise ValueError("target must not be empty")
     if canonical == "mug":
+        if _mug_rescue_r01_enabled():
+            return MUG_RESCUE_PRESET_R01
         return MUG_RESCUE_PRESET
     slug = canonical.replace(" ", "-")
     return InferencePreset(
@@ -104,6 +126,7 @@ def landmark_rescue_preset(landmark: str) -> InferencePreset:
 
 __all__ = [
     "MUG_RESCUE_PRESET",
+    "MUG_RESCUE_PRESET_R01",
     "ROIRescuePreset",
     "SUNBLOCK_ROI_RESCUE_PRESET",
     "landmark_rescue_preset",

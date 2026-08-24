@@ -16,6 +16,7 @@ from agent.vision_detector import (
     DetectionBatch,
     InferencePreset,
     MUG_RESCUE_PRESET,
+    MUG_RESCUE_PRESET_R01,
     ROIRescuePreset,
     RGBFrame,
     RegionSearchConfig,
@@ -424,6 +425,69 @@ class YOLOEVisionDetectorTests(unittest.TestCase):
         self.assertEqual(tumbler.image_size, 1280)
         self.assertEqual(tumbler.confidence, 0.25)
         self.assertEqual(tumbler.name, "target-rescue-tumbler")
+
+    def test_mug_rescue_r01_env_off_keeps_baseline_preset(self):
+        with patch.dict(os.environ, {"MARC_MUG_RESCUE_R01": ""}, clear=False):
+            os.environ.pop("MARC_MUG_RESCUE_R01", None)
+            mug = target_rescue_preset("mug")
+        self.assertIs(mug, MUG_RESCUE_PRESET)
+        self.assertEqual(mug.prompts, ("red mug",))
+        self.assertEqual(mug.confidence, 0.25)
+        self.assertEqual(mug.image_size, 1280)
+
+    def test_mug_rescue_r01_env_on_uses_small_red_mug_preset(self):
+        with patch.dict(os.environ, {"MARC_MUG_RESCUE_R01": "1"}, clear=False):
+            mug = target_rescue_preset("mug")
+            tumbler = target_rescue_preset("tumbler")
+            sunblock = target_roi_rescue_preset("sunblock")
+        self.assertIs(mug, MUG_RESCUE_PRESET_R01)
+        self.assertEqual(mug.prompts, ("small red mug",))
+        self.assertEqual(mug.confidence, 0.20)
+        self.assertEqual(mug.image_size, 1280)
+        self.assertEqual(mug.canonical_label("small red mug"), "mug")
+        self.assertEqual(
+            (DEFAULT_LIGHTWEIGHT_PRESET.image_size,
+             DEFAULT_LIGHTWEIGHT_PRESET.confidence),
+            (416, 0.10),
+        )
+        self.assertEqual(
+            (DEFAULT_PRECISE_PRESET.image_size,
+             DEFAULT_PRECISE_PRESET.confidence),
+            (640, 0.15),
+        )
+        self.assertEqual(tumbler.prompts, ("tumbler",))
+        self.assertEqual(tumbler.confidence, 0.25)
+        self.assertEqual(tumbler.image_size, 1280)
+        self.assertIs(sunblock, SUNBLOCK_ROI_RESCUE_PRESET)
+
+    def test_mug_rescue_r01_maps_small_red_mug_to_canonical_mug(self):
+        model = FakeModel(
+            FakeResult(
+                FakeBoxes(
+                    xyxy=[[695.0, 181.0, 714.0, 200.0]],
+                    confidence=[0.24],
+                ),
+                names={0: "small red mug"},
+            )
+        )
+        detector = YOLOEVisionDetector(model=model)
+
+        with tempfile.TemporaryDirectory() as folder:
+            local = detector.detect_local_with_preset(
+                self._image_file(folder),
+                MUG_RESCUE_PRESET_R01,
+                source_id="cam_01",
+            )
+
+        common = local.to_common()
+        self.assertEqual(model.predict_arguments["imgsz"], 1280)
+        self.assertEqual(model.predict_arguments["conf"], 0.20)
+        self.assertEqual(common.detections[0].label, "mug")
+        self.assertEqual(common.detections[0].confidence, 0.24)
+        self.assertEqual(
+            common.detections[0].attributes,
+            {"prompt": "small red mug"},
+        )
 
     def test_target_roi_rescue_preset_exposes_validated_sunblock_contract(self):
         config = target_roi_rescue_preset("sunblock")

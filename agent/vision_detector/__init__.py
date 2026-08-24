@@ -14,6 +14,7 @@ from .detector import (
 from .image_adapter import RGBFrame, ROSImageAdapter
 from .rescue import (
     MUG_RESCUE_PRESET,
+    MUG_RESCUE_PRESET_R01,
     ROIRescuePreset,
     SUNBLOCK_ROI_RESCUE_PRESET,
     landmark_rescue_preset,
@@ -53,6 +54,7 @@ __all__ = [
     "LatencyInput",
     "LatencyReport",
     "MUG_RESCUE_PRESET",
+    "MUG_RESCUE_PRESET_R01",
     "ROIRescuePreset",
     "SUNBLOCK_ROI_RESCUE_PRESET",
     "landmark_rescue_preset",

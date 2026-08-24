@@ -233,6 +233,23 @@ class TestTargetSelector(unittest.TestCase):
         )
         self.assertEqual(TargetSelector.select_target(parsed_sunblock, batch_sunblock).detection.label, "small white bottle")
 
+    def test_small_red_mug_raw_label_matches_canonical_mug_target(self):
+        parsed = ParsedCommand(raw_command="머그", target="mug")
+        batch = DetectionBatch(
+            camera_id="cam_01",
+            detections=[
+                Detection(
+                    label="small red mug",
+                    confidence=1.0,
+                    bbox=(0, 0, 10, 10),
+                    camera_id="cam_01",
+                )
+            ],
+        )
+        selected = TargetSelector.select_target(parsed, batch)
+        self.assertIsNotNone(selected)
+        self.assertEqual(selected.detection.label, "small red mug")
+
     def test_target_candidate_filtering(self):
         parsed = ParsedCommand(raw_command="사람", target="person")
         batch = DetectionBatch(

@@ -592,6 +592,60 @@ class TestStage1RuntimeMugRescue(unittest.TestCase):
         self.assertEqual(pipeline.last_trace.mug_rescue_calls, 1)
         self.assertFalse(pipeline.last_trace.used_mug_rescue)
 
+    def test_mug_rescue_raw_small_red_mug_label_selects_canonical_mug(self):
+        command = "Find the mug on the picnic table."
+        light = _batch(
+            CAM,
+            [
+                Detection(
+                    label="red mug",
+                    confidence=0.9,
+                    bbox=(100.0, 100.0, 200.0, 200.0),
+                    camera_id=CAM,
+                    representative_pixel=(150.0, 200.0),
+                ),
+                Detection(
+                    label="picnic table",
+                    confidence=0.9,
+                    bbox=(300.0, 300.0, 500.0, 450.0),
+                    camera_id=CAM,
+                ),
+            ],
+        )
+        precise = _batch(
+            CAM,
+            [
+                Detection(
+                    label="picnic table",
+                    confidence=0.9,
+                    bbox=(300.0, 300.0, 500.0, 450.0),
+                    camera_id=CAM,
+                ),
+            ],
+        )
+        rescue = _batch(
+            CAM,
+            [
+                Detection(
+                    label="small red mug",
+                    confidence=0.24,
+                    bbox=(695.0, 181.0, 714.0, 200.0),
+                    camera_id=CAM,
+                    representative_pixel=(704.0, 200.0),
+                    attributes={"prompt": "small red mug"},
+                ),
+            ],
+        )
+        pipeline = _pipeline(lightweight=[light], precise=precise, mug_rescue=rescue)
+        result = pipeline.run(command, client=object())
+
+        self.assertEqual(result.target_type, "mug")
+        self.assertEqual(result.camera_id, CAM)
+        self.assertEqual(pipeline._mug_rescue_calls, [CAM])
+        self.assertTrue(pipeline.last_trace.used_mug_rescue)
+        self.assertEqual(pipeline.last_trace.selected_target_label, "small red mug")
+        self.assertEqual(pipeline.last_trace.selected_landmark_label, "picnic table")
+
 
 class TestStage1MugFreshFrameRescue(unittest.TestCase):
     def test_fresh_reacquisition_once_on_mug_miss(self):
