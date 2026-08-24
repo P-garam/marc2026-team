@@ -320,6 +320,74 @@ class TestTargetSelector(unittest.TestCase):
         self.assertIsNotNone(selected_cam)
         self.assertEqual(selected_cam.camera_id, "cam_A")
 
+    def test_select_camera_fire_hydrant_matches_hydrant_landmark(self):
+        """Vision 'fire hydrant' must match Parser landmark 'hydrant' (lf03 contract)."""
+        parsed = ParsedCommand(
+            raw_command="Find the tumbler near the fire hydrant.",
+            target="tumbler",
+            landmark="hydrant",
+            relation="near",
+        )
+        batch_a = DetectionBatch(
+            camera_id="cam_A",
+            detections=[
+                Detection(
+                    label="fire hydrant",
+                    confidence=0.55,
+                    bbox=(10.0, 10.0, 40.0, 80.0),
+                    camera_id="cam_A",
+                ),
+            ],
+        )
+        batch_b = DetectionBatch(
+            camera_id="cam_B",
+            detections=[
+                Detection(
+                    label="person",
+                    confidence=0.9,
+                    bbox=(10.0, 10.0, 50.0, 50.0),
+                    camera_id="cam_B",
+                ),
+            ],
+        )
+        selected_cam = TargetSelector.select_camera(parsed, [batch_a, batch_b])
+        self.assertIsNotNone(selected_cam)
+        self.assertEqual(selected_cam.camera_id, "cam_A")
+        self.assertIn("fallback to landmark", selected_cam.reason)
+
+    def test_select_camera_no_hydrant_evidence_still_none(self):
+        parsed = ParsedCommand(
+            raw_command="Find the tumbler near the fire hydrant.",
+            target="tumbler",
+            landmark="hydrant",
+            relation="near",
+        )
+        batch_a = DetectionBatch(
+            camera_id="cam_A",
+            detections=[
+                Detection(
+                    label="person",
+                    confidence=0.9,
+                    bbox=(10.0, 10.0, 50.0, 50.0),
+                    camera_id="cam_A",
+                ),
+            ],
+        )
+        batch_b = DetectionBatch(
+            camera_id="cam_B",
+            detections=[
+                Detection(
+                    label="bench",
+                    confidence=0.8,
+                    bbox=(10.0, 10.0, 50.0, 50.0),
+                    camera_id="cam_B",
+                ),
+            ],
+        )
+        selected_cam = TargetSelector.select_camera(parsed, [batch_a, batch_b])
+        self.assertIsNone(selected_cam)
+
+
 if __name__ == "__main__":
     unittest.main()
 

@@ -37,6 +37,8 @@ def normalize_label(label: Optional[str]) -> str:
         "sunscreen bottle": "sunblock",
         "small white bottle": "sunblock",
         "red mug": "mug",
+        # Vision DEFAULT_PROMPTS use "fire hydrant"; Parser landmark key is "hydrant".
+        "fire hydrant": "hydrant",
     }
     return synonyms.get(label, label)
 

@@ -7,7 +7,13 @@ and that optional fields may be omitted. No module implementation is exercised.
 import unittest
 from dataclasses import fields
 
-from agent.schemas import Detection, DetectionBatch, ParsedCommand, SelectedTarget
+from agent.schemas import (
+    Detection,
+    DetectionBatch,
+    ParsedCommand,
+    SelectedTarget,
+    normalize_label,
+)
 
 
 def _field_names(cls):
@@ -157,6 +163,26 @@ class TestSelectedTarget(unittest.TestCase):
         self.assertEqual(
             selected.landmark_detection.camera_id, selected.detection.camera_id
         )
+
+
+class TestNormalizeLabel(unittest.TestCase):
+    def test_fire_hydrant_canonicalizes_to_hydrant(self):
+        self.assertEqual(normalize_label("fire hydrant"), "hydrant")
+        self.assertEqual(normalize_label("Fire Hydrant"), "hydrant")
+        self.assertEqual(normalize_label("fire_hydrant"), "hydrant")
+
+    def test_hydrant_stays_hydrant(self):
+        self.assertEqual(normalize_label("hydrant"), "hydrant")
+
+    def test_existing_synonyms_unchanged(self):
+        self.assertEqual(normalize_label("picnic table"), "picnic table")
+        self.assertEqual(normalize_label("picnic_table"), "picnic table")
+        self.assertEqual(normalize_label("bench"), "bench")
+        self.assertEqual(normalize_label("parking lot"), "parking lot")
+        self.assertEqual(normalize_label("trash can"), "trash can")
+        self.assertEqual(normalize_label("red mug"), "mug")
+        self.assertEqual(normalize_label("pencil case"), "pencilcase")
+        self.assertEqual(normalize_label("sunscreen bottle"), "sunblock")
 
 
 if __name__ == "__main__":
