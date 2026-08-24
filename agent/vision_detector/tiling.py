@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Sequence
+from typing import Optional, Sequence
 
 from .types import Detection
 
@@ -36,6 +36,51 @@ class TiledInferenceConfig:
         object.__setattr__(self, "nms_iou", nms_iou)
 
 
+@dataclass(frozen=True)
+class RegionSearchConfig:
+    """How to search a caller-selected region at one or more crop scales.
+
+    Camera and landmark selection deliberately stay outside Vision.  The
+    caller supplies one original-frame region, then this configuration controls
+    only how that region is expanded and split into overlapping inference
+    windows.
+    """
+
+    window_sizes: tuple[int, ...] = (160,)
+    overlap_ratio: float = 0.50
+    padding_ratio: float = 0.10
+    nms_iou: float = 0.50
+    max_windows: Optional[int] = None
+
+    def __post_init__(self) -> None:
+        window_sizes = tuple(int(size) for size in self.window_sizes)
+        overlap_ratio = float(self.overlap_ratio)
+        padding_ratio = float(self.padding_ratio)
+        nms_iou = float(self.nms_iou)
+        max_windows = (
+            None if self.max_windows is None else int(self.max_windows)
+        )
+
+        if not window_sizes or any(size <= 0 for size in window_sizes):
+            raise ValueError("window_sizes must contain positive values")
+        if len(window_sizes) != len(set(window_sizes)):
+            raise ValueError("window_sizes must not contain duplicates")
+        if not 0.0 <= overlap_ratio < 1.0:
+            raise ValueError("overlap_ratio must satisfy 0 <= value < 1")
+        if padding_ratio < 0.0:
+            raise ValueError("padding_ratio must be non-negative")
+        if not 0.0 <= nms_iou <= 1.0:
+            raise ValueError("nms_iou must be from 0 to 1")
+        if max_windows is not None and max_windows <= 0:
+            raise ValueError("max_windows must be positive when provided")
+
+        object.__setattr__(self, "window_sizes", window_sizes)
+        object.__setattr__(self, "overlap_ratio", overlap_ratio)
+        object.__setattr__(self, "padding_ratio", padding_ratio)
+        object.__setattr__(self, "nms_iou", nms_iou)
+        object.__setattr__(self, "max_windows", max_windows)
+
+
 def generate_tile_bounds(
     width: int,
     height: int,
@@ -66,6 +111,44 @@ def generate_tile_bounds(
         for y1 in starts(height)
         for x1 in starts(width)
     )
+
+
+def generate_region_search_bounds(
+    region_bounds: Sequence[int],
+    config: RegionSearchConfig,
+) -> tuple[tuple[int, int, int, int], ...]:
+    """Generate original-frame windows that fully cover one clamped region."""
+
+    if len(region_bounds) != 4:
+        raise ValueError("region_bounds must contain four values")
+    left, top, right, bottom = (int(value) for value in region_bounds)
+    width = right - left
+    height = bottom - top
+    if width <= 0 or height <= 0:
+        raise ValueError("region_bounds must have positive area")
+
+    windows: list[tuple[int, int, int, int]] = []
+    seen: set[tuple[int, int, int, int]] = set()
+    for window_size in config.window_sizes:
+        overlap = int(window_size * config.overlap_ratio)
+        tile_config = TiledInferenceConfig(
+            tile_size=window_size,
+            overlap=overlap,
+            nms_iou=config.nms_iou,
+        )
+        for x1, y1, x2, y2 in generate_tile_bounds(width, height, tile_config):
+            bounds = (x1 + left, y1 + top, x2 + left, y2 + top)
+            if bounds not in seen:
+                seen.add(bounds)
+                windows.append(bounds)
+
+    if config.max_windows is not None and len(windows) > config.max_windows:
+        raise ValueError(
+            "region search requires "
+            f"{len(windows)} windows, exceeding max_windows="
+            f"{config.max_windows}"
+        )
+    return tuple(windows)
 
 
 def _bbox_iou(left: Sequence[float], right: Sequence[float]) -> float:

@@ -18,6 +18,7 @@ from agent.vision_detector import (
     MUG_RESCUE_PRESET,
     ROIRescuePreset,
     RGBFrame,
+    RegionSearchConfig,
     SUNBLOCK_ROI_RESCUE_PRESET,
     TiledInferenceConfig,
     VisionDetection,
@@ -28,6 +29,7 @@ from agent.vision_detector import (
     target_roi_rescue_preset,
 )
 from agent.vision_detector.detector import _require_offline_clip_dependency
+from agent.vision_detector.tiling import generate_region_search_bounds
 
 
 class FakeTensor:
@@ -729,6 +731,116 @@ class YOLOEVisionDetectorTests(unittest.TestCase):
                 roi_bbox=(1.0, 1.0, 3.0, 3.0),
                 preset=preset,
             )
+
+    def test_region_search_restores_coordinates_deduplicates_and_keeps_metadata(self):
+        model = FakeModel(
+            [
+                FakeResult(
+                    FakeBoxes(
+                        xyxy=[[3.0, 1.0, 4.0, 3.0]],
+                        confidence=[0.8],
+                    ),
+                    orig_shape=(4, 4),
+                ),
+                FakeResult(
+                    FakeBoxes(
+                        xyxy=[[1.0, 1.0, 2.0, 3.0]],
+                        confidence=[0.7],
+                    ),
+                    orig_shape=(4, 4),
+                ),
+            ]
+        )
+        detector = YOLOEVisionDetector(prompts=("person",), model=model)
+        frame = RGBFrame(
+            camera_id="rig-search",
+            width=8,
+            height=6,
+            data=bytes(8 * 6 * 3),
+            timestamp_sec=8.5,
+        )
+
+        batch = detector.detect_region_search(
+            frame,
+            search_bbox=(1.0, 1.0, 7.0, 5.0),
+            preset=InferencePreset("person-search", ("person",), 0.1, 640),
+            config=RegionSearchConfig(
+                window_sizes=(4,),
+                overlap_ratio=0.5,
+                padding_ratio=0.0,
+                nms_iou=0.5,
+            ),
+        )
+
+        self.assertIsInstance(batch, DetectionBatch)
+        self.assertEqual(batch.camera_id, "rig-search")
+        self.assertEqual((batch.image_width, batch.image_height), (8, 6))
+        self.assertEqual(len(batch.detections), 1)
+        self.assertEqual(batch.detections[0].confidence, 0.8)
+        self.assertEqual(batch.detections[0].bbox, (4.0, 2.0, 5.0, 4.0))
+        self.assertEqual(len(model.predict_history), 2)
+        self.assertTrue(
+            all(call["source"].shape == (4, 4, 3) for call in model.predict_history)
+        )
+
+    def test_region_search_checks_window_budget_before_inference(self):
+        model = FakeModel(FakeResult(None))
+        detector = YOLOEVisionDetector(model=model)
+        frame = RGBFrame(
+            camera_id="rig-budget",
+            width=10,
+            height=10,
+            data=bytes(10 * 10 * 3),
+        )
+
+        with self.assertRaisesRegex(ValueError, "exceeding max_windows=15"):
+            detector.detect_region_search(
+                frame,
+                search_bbox=(0.0, 0.0, 10.0, 10.0),
+                preset=InferencePreset("person-search", ("person",), 0.1, 640),
+                config=RegionSearchConfig(
+                    window_sizes=(4,),
+                    overlap_ratio=0.5,
+                    padding_ratio=0.0,
+                    max_windows=15,
+                ),
+            )
+
+        self.assertEqual(model.predict_history, [])
+
+    def test_region_search_config_rejects_invalid_values(self):
+        invalid_configs = (
+            {"window_sizes": ()},
+            {"window_sizes": (160, 160)},
+            {"window_sizes": (0,)},
+            {"overlap_ratio": 1.0},
+            {"padding_ratio": -0.1},
+            {"nms_iou": 1.1},
+            {"max_windows": 0},
+        )
+        for values in invalid_configs:
+            with self.subTest(values=values):
+                with self.assertRaises(ValueError):
+                    RegionSearchConfig(**values)
+
+    def test_region_search_generates_multiple_scales_in_original_coordinates(self):
+        bounds = generate_region_search_bounds(
+            (2, 3, 8, 7),
+            RegionSearchConfig(
+                window_sizes=(4, 6),
+                overlap_ratio=0.5,
+                padding_ratio=0.0,
+            ),
+        )
+
+        self.assertEqual(
+            bounds,
+            (
+                (2, 3, 6, 7),
+                (4, 3, 8, 7),
+                (2, 3, 8, 7),
+            ),
+        )
 
     def test_multi_camera_results_remain_separate(self):
         model = FakeModel(

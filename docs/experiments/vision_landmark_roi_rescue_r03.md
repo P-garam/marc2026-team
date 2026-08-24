@@ -314,3 +314,46 @@ prompt가 바뀐 호출은 같은 값을 INFO log로 남긴다. 기존
 
 서버의 절대 시간은 다를 수 있지만, 실제 YOLOE에서도 cache hit 시 MobileCLIP
 embedding 재생성이 생략되는 것을 확인했다.
+
+## 7. lf02 실제 E2E 후속 검증
+
+2026-08-24 공유된 실제 lf02 E2E에서는 Runtime control flow regression이 없었고,
+기존과 같이 full-frame tumbler detection에서 target을 찾지 못했다. production ROI
+preset이 등록되지 않은 상태이므로 이 결과는 ROI preset의 성공 또는 실패 재현으로
+계산하지 않는다. 현재 로컬에 보존된 독립 lf02 positive frame은 2026-08-23에
+캡처한 6-camera 세트 한 개뿐이다.
+
+해당 세트의 canonical bench proposal 전체를 다시 검사했다. 이번 실행에서는
+13개 ROI가 반환됐으며 `small black tumbler`, `imgsz=1600`, padding `0.25` 결과는
+다음과 같았다.
+
+- target confidence: `0.100135`
+- 다른 ROI 최고 confidence: `0.080764`
+- 분리 폭: `0.019372`
+- 두 값을 분리하는 중간 threshold: 약 `0.09045`
+
+9개 visual prompt를 비교했지만 더 안정적인 후보는 없었다. `small dark tumbler`는
+target `0.114521`, 오탐 `0.099300`으로 분리 폭이 더 작았고, 나머지 주요 후보는
+오탐 confidence가 target confidence보다 높았다.
+
+독립 frame을 대신할 수는 없지만 민감도를 확인하기 위해 동일 positive frame에서
+밝기 5개, padding 5개, ROI shift 6개를 적용했다. threshold `0.09`를 통과한 경우는
+16개 중 6개였고 target confidence 최솟값은 `0.033491`이었다. 특히 padding과 ROI
+위치가 조금만 달라져도 confidence가 threshold 아래로 내려갔다.
+
+**판정: `MORE DATA REQUIRED — DO NOT REGISTER`**
+
+현재 값을 production `target_roi_rescue_preset("tumbler")`로 등록하지 않는다.
+Runtime 변경 없이 preset만 추가할 수 있는 계약은 준비돼 있지만, 잘못 등록하면
+음성 ROI의 `0.080764` 후보가 camera selection에 섞이거나 실제 target이 작은 ROI
+변화만으로 누락될 수 있다. 다음 등록 검토에는 서로 다른 Practice round에서 캡처한
+독립 positive frame과 전체 6-camera bench ROI가 필요하다. 합성 변형 결과는 독립
+positive 표본으로 계산하지 않는다.
+
+## 8. Stage 1 전체 LF 후속 감사
+
+2026-08-24에 추가 확보한 umbrella 4개, tumbler 4개, pencilcase 1개 problem의
+6-camera frame을 사용한 후속 결과는
+[`vision_stage1_lf_failure_audit_r03.md`](vision_stage1_lf_failure_audit_r03.md)에
+정리했다. 여러 독립 scene에서도 안전한 공통 threshold가 확인되지 않아 umbrella,
+tumbler, pencilcase production preset은 추가하지 않는다.

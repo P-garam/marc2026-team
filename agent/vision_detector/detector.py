@@ -16,8 +16,10 @@ from agent.schemas import DetectionBatch as CommonDetectionBatch
 
 from .image_adapter import RGBFrame
 from .tiling import (
+    RegionSearchConfig,
     TiledInferenceConfig,
     deduplicate_detections,
+    generate_region_search_bounds,
     generate_tile_bounds,
     offset_detection,
 )
@@ -528,6 +530,29 @@ class YOLOEVisionDetector:
             padding_ratio=padding_ratio,
         ).to_common()
 
+    def detect_region_search(
+        self,
+        frame: RGBFrame,
+        search_bbox: Sequence[float],
+        preset: InferencePreset,
+        config: Optional[RegionSearchConfig] = None,
+    ) -> CommonDetectionBatch:
+        """Search one caller-selected region with overlapping crop inference.
+
+        ``search_bbox`` is expressed in original CCTV coordinates.  Vision
+        performs no camera or landmark reasoning; it only expands and covers
+        the supplied region according to ``config``.  Every returned bbox is
+        restored to the original frame and the existing common batch contract
+        is preserved.
+        """
+
+        return self.detect_local_region_search(
+            frame=frame,
+            search_bbox=search_bbox,
+            preset=preset,
+            config=config,
+        ).to_common()
+
     def detect_local_region(
         self,
         frame: RGBFrame,
@@ -569,6 +594,53 @@ class YOLOEVisionDetector:
             detections=deduplicate_detections(remapped, 0.50),
             model_name=crop_batch.model_name,
             inference_ms=crop_batch.inference_ms,
+            timestamp_sec=frame.timestamp_sec,
+        )
+
+    def detect_local_region_search(
+        self,
+        frame: RGBFrame,
+        search_bbox: Sequence[float],
+        preset: InferencePreset,
+        config: Optional[RegionSearchConfig] = None,
+    ) -> VisionDetectionBatch:
+        """Search one region while retaining Vision-only diagnostics."""
+
+        if not isinstance(frame, RGBFrame):
+            raise TypeError("region search requires an RGBFrame")
+        selected_config = config or RegionSearchConfig()
+        region_bounds = _region_bounds(
+            search_bbox,
+            frame_width=frame.width,
+            frame_height=frame.height,
+            padding_ratio=selected_config.padding_ratio,
+        )
+        windows = generate_region_search_bounds(region_bounds, selected_config)
+
+        detections: list[VisionDetection] = []
+        inference_ms = 0.0
+        model_name: Optional[str] = None
+        for window in windows:
+            batch = self.detect_local_region(
+                frame=frame,
+                roi_bbox=window,
+                preset=preset,
+                padding_ratio=0.0,
+            )
+            inference_ms += batch.inference_ms or 0.0
+            model_name = model_name or batch.model_name
+            detections.extend(batch.detections)
+
+        return VisionDetectionBatch(
+            source_id=frame.camera_id,
+            image_width=frame.width,
+            image_height=frame.height,
+            detections=deduplicate_detections(
+                detections,
+                selected_config.nms_iou,
+            ),
+            model_name=model_name,
+            inference_ms=round(inference_ms, 3),
             timestamp_sec=frame.timestamp_sec,
         )
 
