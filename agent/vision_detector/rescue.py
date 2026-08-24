@@ -60,7 +60,7 @@ class ROIRescuePreset:
 SUNBLOCK_ROI_RESCUE_PRESET = ROIRescuePreset(
     inference_preset=InferencePreset(
         name="sunblock-roi-rescue",
-        prompts=("white sunscreen bottle",),
+        prompts=("white sunscreen bottle", "green drink bottle"),
         confidence=0.10,
         image_size=1600,
         label_aliases=(("white sunscreen bottle", "sunblock"),),
