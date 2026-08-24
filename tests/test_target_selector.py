@@ -122,14 +122,19 @@ class TestTargetSelector(unittest.TestCase):
         batch = DetectionBatch(
             camera_id="cam_01",
             detections=[
+                # bench height = 40 (10 to 50), ly_max = 50. 40 * 0.4 = 16. Valid range for ty_max is 34 to 66.
                 Detection(label="bench", confidence=1.0, bbox=(90.0, 10.0, 110.0, 50.0), camera_id="cam_01"),
-                Detection(label="person", confidence=1.0, bbox=(90.0, 60.0, 110.0, 100.0), camera_id="cam_01"), # center (100, 80). dist = 50 <= 80 (near)
-                Detection(label="person", confidence=1.0, bbox=(200.0, 10.0, 220.0, 50.0), camera_id="cam_01"), # center (210, 30). dist = 110 > 80 (not near)
+
+                # ty_max = 55. diff = 5 <= 16. Valid beside.
+                Detection(label="person", confidence=1.0, bbox=(90.0, 40.0, 110.0, 55.0), camera_id="cam_01"),
+
+                # ty_max = 100. diff = 50 > 16. Invalid beside (too far down/up).
+                Detection(label="person", confidence=1.0, bbox=(200.0, 60.0, 220.0, 100.0), camera_id="cam_01"),
             ]
         )
         selected = TargetSelector.select_target(parsed, batch)
         self.assertIsNotNone(selected)
-        self.assertEqual(selected.detection.bbox[1], 60.0)  # Beside person chosen
+        self.assertEqual(selected.detection.bbox[3], 55.0)  # Valid beside person chosen
         self.assertIn("Relation match 'beside'(+30)", selected.match_reason)
 
     def test_select_target_no_landmark(self):
