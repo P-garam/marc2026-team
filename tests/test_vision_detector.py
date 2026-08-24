@@ -15,13 +15,21 @@ from agent.vision_detector import (
     Detection,
     DetectionBatch,
     InferencePreset,
+    MUG_RESCUE_PRESET,
+    ROIRescuePreset,
     RGBFrame,
+    RegionSearchConfig,
+    SUNBLOCK_ROI_RESCUE_PRESET,
     TiledInferenceConfig,
     VisionDetection,
     VisionDetectionBatch,
     YOLOEVisionDetector,
+    landmark_rescue_preset,
+    target_rescue_preset,
+    target_roi_rescue_preset,
 )
 from agent.vision_detector.detector import _require_offline_clip_dependency
+from agent.vision_detector.tiling import generate_region_search_bounds
 
 
 class FakeTensor:
@@ -61,12 +69,19 @@ class FakeModel:
         self.results = list(result) if isinstance(result, (list, tuple)) else [result]
         self.prompts = None
         self.prompt_history = []
+        self.embedding_history = []
+        self.class_embedding_history = []
         self.predict_arguments = None
         self.predict_history = []
 
-    def set_classes(self, prompts):
+    def get_text_pe(self, prompts):
+        self.embedding_history.append(prompts)
+        return ("embedding", tuple(prompts))
+
+    def set_classes(self, prompts, embeddings=None):
         self.prompts = prompts
         self.prompt_history.append(prompts)
+        self.class_embedding_history.append(embeddings)
 
     def predict(self, **kwargs):
         self.predict_arguments = kwargs
@@ -303,6 +318,150 @@ class YOLOEVisionDetectorTests(unittest.TestCase):
             [(0.05, 320), (0.25, 960)],
         )
 
+    def test_prompt_embeddings_are_cached_across_preset_switches(self):
+        model = FakeModel([FakeResult(), FakeResult(), FakeResult(), FakeResult()])
+        detector = YOLOEVisionDetector(model=model)
+        first = InferencePreset("first", ("picnic table",), 0.15, 1280)
+        second = InferencePreset(
+            "second",
+            ("white sunscreen bottle",),
+            0.10,
+            1600,
+        )
+
+        with tempfile.TemporaryDirectory() as folder:
+            image = self._image_file(folder)
+            detector.detect_local_with_preset(image, first)
+            detector.detect_local_with_preset(image, second)
+            detector.detect_local_with_preset(image, first)
+
+            cached_timing = detector.last_timing
+            detector.detect_local_with_preset(image, first)
+            unchanged_timing = detector.last_timing
+
+        self.assertEqual(
+            model.embedding_history,
+            [["picnic table"], ["white sunscreen bottle"]],
+        )
+        self.assertEqual(
+            model.prompt_history,
+            [
+                ["picnic table"],
+                ["white sunscreen bottle"],
+                ["picnic table"],
+            ],
+        )
+        self.assertTrue(all(model.class_embedding_history))
+        self.assertTrue(cached_timing.prompt_changed)
+        self.assertTrue(cached_timing.embedding_cache_hit)
+        self.assertEqual(cached_timing.embedding_ms, 0.0)
+        self.assertGreaterEqual(cached_timing.set_classes_ms, 0.0)
+        self.assertGreaterEqual(cached_timing.predict_ms, 0.0)
+        self.assertFalse(unchanged_timing.prompt_changed)
+        self.assertIsNone(unchanged_timing.embedding_cache_hit)
+        self.assertEqual(unchanged_timing.set_classes_ms, 0.0)
+
+    def test_mug_rescue_uses_explicit_preset_and_common_contract(self):
+        model = FakeModel(
+            FakeResult(
+                FakeBoxes(
+                    xyxy=[[695.0, 181.0, 714.0, 200.0]],
+                    confidence=[0.32],
+                ),
+                names={0: "red mug"},
+            )
+        )
+        detector = YOLOEVisionDetector(model=model)
+
+        with tempfile.TemporaryDirectory() as folder:
+            local = detector.detect_local_with_preset(
+                self._image_file(folder),
+                MUG_RESCUE_PRESET,
+                source_id="rig_1_a",
+            )
+
+        common = local.to_common()
+        self.assertEqual(MUG_RESCUE_PRESET.prompts, ("red mug",))
+        self.assertEqual(MUG_RESCUE_PRESET.image_size, 1280)
+        self.assertEqual(MUG_RESCUE_PRESET.confidence, 0.25)
+        self.assertEqual(model.predict_arguments["imgsz"], 1280)
+        self.assertEqual(model.predict_arguments["conf"], 0.25)
+        self.assertEqual(common.camera_id, "rig_1_a")
+        self.assertEqual(common.detections[0].camera_id, "rig_1_a")
+        self.assertEqual(common.detections[0].label, "mug")
+        self.assertEqual(common.detections[0].confidence, 0.32)
+        self.assertEqual(
+            common.detections[0].bbox,
+            (695.0, 181.0, 714.0, 200.0),
+        )
+        self.assertEqual(
+            common.detections[0].attributes,
+            {"prompt": "red mug"},
+        )
+        self.assertEqual(
+            (DEFAULT_LIGHTWEIGHT_PRESET.image_size,
+             DEFAULT_LIGHTWEIGHT_PRESET.confidence),
+            (416, 0.10),
+        )
+
+    def test_landmark_rescue_preset_normalizes_landmark_prompt(self):
+        preset = landmark_rescue_preset("picnic_table")
+        self.assertEqual(preset.prompts, ("picnic table",))
+        self.assertEqual(preset.image_size, 1280)
+        self.assertEqual(preset.confidence, 0.15)
+        self.assertEqual(preset.name, "landmark-rescue-picnic-table")
+
+        bench = landmark_rescue_preset("bench")
+        self.assertEqual(bench.prompts, ("bench",))
+        self.assertEqual(bench.name, "landmark-rescue-bench")
+
+    def test_target_rescue_preset_reuses_mug_and_builds_generic(self):
+        mug = target_rescue_preset("mug")
+        self.assertIs(mug, MUG_RESCUE_PRESET)
+
+        tumbler = target_rescue_preset("tumbler")
+        self.assertEqual(tumbler.prompts, ("tumbler",))
+        self.assertEqual(tumbler.image_size, 1280)
+        self.assertEqual(tumbler.confidence, 0.25)
+        self.assertEqual(tumbler.name, "target-rescue-tumbler")
+
+    def test_target_roi_rescue_preset_exposes_validated_sunblock_contract(self):
+        config = target_roi_rescue_preset("sunblock")
+        self.assertIs(config, SUNBLOCK_ROI_RESCUE_PRESET)
+        self.assertIs(
+            target_roi_rescue_preset("sunscreen_bottle"),
+            SUNBLOCK_ROI_RESCUE_PRESET,
+        )
+
+        preset = config.inference_preset
+        self.assertEqual(preset.name, "sunblock-roi-rescue")
+        self.assertEqual(
+            preset.prompts,
+            ("white sunscreen bottle", "green drink bottle"),
+        )
+        self.assertEqual(preset.image_size, 1600)
+        self.assertEqual(preset.confidence, 0.10)
+        self.assertEqual(
+            preset.label_aliases,
+            (("white sunscreen bottle", "sunblock"),),
+        )
+        self.assertEqual(
+            preset.canonical_label("white sunscreen bottle"),
+            "sunblock",
+        )
+        self.assertEqual(
+            preset.canonical_label("green drink bottle"),
+            "green drink bottle",
+        )
+        self.assertEqual(config.padding_ratio, 0.10)
+
+    def test_target_roi_rescue_preset_skips_unvalidated_targets(self):
+        self.assertIsNone(target_roi_rescue_preset("tumbler"))
+        with self.assertRaisesRegex(ValueError, "target must not be empty"):
+            target_roi_rescue_preset("  ")
+        with self.assertRaisesRegex(ValueError, "padding_ratio"):
+            ROIRescuePreset(MUG_RESCUE_PRESET, -0.1)
+
     def test_visual_prompt_alias_preserves_canonical_common_label(self):
         model = FakeModel(
             FakeResult(
@@ -385,6 +544,313 @@ class YOLOEVisionDetectorTests(unittest.TestCase):
         self.assertEqual(len(model.predict_history), 2)
         self.assertTrue(
             all(call["source"].shape == (2, 2, 3) for call in model.predict_history)
+        )
+
+    def test_selected_camera_tiled_precise_preserves_alias_and_common_contract(self):
+        model = FakeModel(
+            FakeResult(
+                FakeBoxes(
+                    xyxy=[[0.0, 0.0, 1.0, 1.0]],
+                    confidence=[0.25],
+                ),
+                orig_shape=(2, 2),
+                names={0: "black thermos"},
+            )
+        )
+        detector = YOLOEVisionDetector(model=model)
+        frame = RGBFrame(
+            camera_id="rig-selected",
+            width=2,
+            height=2,
+            data=bytes(2 * 2 * 3),
+        )
+        preset = InferencePreset(
+            "selected-camera-tumbler",
+            ("black thermos",),
+            0.01,
+            960,
+            label_aliases=(("black thermos", "tumbler"),),
+        )
+
+        batch = detector.detect_precise_tiled(
+            frame,
+            preset=preset,
+            config=TiledInferenceConfig(tile_size=2, overlap=0),
+        )
+
+        self.assertIsInstance(batch, DetectionBatch)
+        self.assertEqual(batch.camera_id, "rig-selected")
+        self.assertEqual((batch.image_width, batch.image_height), (2, 2))
+        self.assertEqual(batch.detections[0].camera_id, "rig-selected")
+        self.assertEqual(batch.detections[0].label, "tumbler")
+        self.assertEqual(batch.detections[0].bbox, (0.0, 0.0, 1.0, 1.0))
+        self.assertEqual(
+            batch.detections[0].attributes,
+            {"prompt": "black thermos"},
+        )
+
+    def test_region_detection_restores_original_coordinates_and_metadata(self):
+        model = FakeModel(
+            FakeResult(
+                FakeBoxes(
+                    xyxy=[[1.0, 2.0, 4.0, 5.0]],
+                    confidence=[0.42],
+                ),
+                orig_shape=(6, 6),
+                names={0: "outdoor picnic table"},
+            )
+        )
+        detector = YOLOEVisionDetector(model=model)
+        frame = RGBFrame(
+            camera_id="rig_3_b",
+            width=10,
+            height=8,
+            data=bytes(10 * 8 * 3),
+            timestamp_sec=12.5,
+        )
+        preset = InferencePreset(
+            "picnic-table-region-test",
+            ("outdoor picnic table",),
+            0.15,
+            1280,
+            label_aliases=(("outdoor picnic table", "picnic table"),),
+        )
+
+        batch = detector.detect_region(
+            frame,
+            roi_bbox=(2.0, 1.0, 6.0, 5.0),
+            preset=preset,
+            padding_ratio=0.25,
+        )
+
+        self.assertIsInstance(batch, DetectionBatch)
+        self.assertEqual(batch.camera_id, "rig_3_b")
+        self.assertEqual((batch.image_width, batch.image_height), (10, 8))
+        self.assertEqual(len(batch.detections), 1)
+        detection = batch.detections[0]
+        self.assertEqual(detection.camera_id, "rig_3_b")
+        self.assertEqual(detection.label, "picnic table")
+        self.assertEqual(detection.bbox, (2.0, 2.0, 5.0, 5.0))
+        self.assertEqual(
+            detection.attributes,
+            {"prompt": "outdoor picnic table"},
+        )
+        self.assertEqual(model.predict_arguments["source"].shape, (6, 6, 3))
+        self.assertEqual(model.predict_arguments["imgsz"], 1280)
+        self.assertEqual(model.predict_arguments["conf"], 0.15)
+
+    def test_region_detection_clamps_crop_and_result_to_original_frame(self):
+        model = FakeModel(
+            FakeResult(
+                FakeBoxes(
+                    xyxy=[[-2.0, -1.0, 20.0, 20.0]],
+                    confidence=[0.5],
+                ),
+                orig_shape=(3, 5),
+            )
+        )
+        detector = YOLOEVisionDetector(prompts=("person",), model=model)
+        frame = RGBFrame(
+            camera_id="rig-edge",
+            width=10,
+            height=8,
+            data=bytes(10 * 8 * 3),
+        )
+
+        batch = detector.detect_region(
+            frame,
+            roi_bbox=(0.0, 0.0, 3.0, 2.0),
+            preset=InferencePreset("person-region", ("person",), 0.1, 640),
+            padding_ratio=0.5,
+        )
+
+        self.assertEqual(model.predict_arguments["source"].shape, (3, 5, 3))
+        self.assertEqual(batch.detections[0].bbox, (0.0, 0.0, 5.0, 3.0))
+
+    def test_region_detection_deduplicates_canonical_alias_results(self):
+        model = FakeModel(
+            FakeResult(
+                FakeBoxes(
+                    xyxy=[
+                        [1.0, 1.0, 4.0, 4.0],
+                        [1.0, 1.0, 4.0, 4.0],
+                    ],
+                    confidence=[0.8, 0.7],
+                    classes=[0, 1],
+                ),
+                orig_shape=(6, 6),
+                names={0: "picnic table", 1: "outdoor picnic table"},
+            )
+        )
+        detector = YOLOEVisionDetector(model=model)
+        frame = RGBFrame(
+            camera_id="rig-dedup",
+            width=8,
+            height=8,
+            data=bytes(8 * 8 * 3),
+        )
+        preset = InferencePreset(
+            "picnic-table-region-dedup",
+            ("picnic table", "outdoor picnic table"),
+            0.1,
+            640,
+            label_aliases=(("outdoor picnic table", "picnic table"),),
+        )
+
+        batch = detector.detect_region(
+            frame,
+            roi_bbox=(1.0, 1.0, 7.0, 7.0),
+            preset=preset,
+            padding_ratio=0.0,
+        )
+
+        self.assertEqual(len(batch.detections), 1)
+        self.assertEqual(batch.detections[0].label, "picnic table")
+        self.assertEqual(batch.detections[0].confidence, 0.8)
+        self.assertEqual(batch.detections[0].bbox, (2.0, 2.0, 5.0, 5.0))
+
+    def test_region_detection_rejects_invalid_roi(self):
+        detector = YOLOEVisionDetector(model=FakeModel(FakeResult(None)))
+        frame = RGBFrame(
+            camera_id="rig-invalid",
+            width=10,
+            height=8,
+            data=bytes(10 * 8 * 3),
+        )
+        preset = InferencePreset("person-region", ("person",), 0.1, 640)
+
+        invalid_cases = (
+            ((1.0, 1.0, 1.0, 3.0), 0.25),
+            ((20.0, 20.0, 30.0, 30.0), 0.25),
+            ((1.0, 1.0, 3.0), 0.25),
+            ((1.0, 1.0, 3.0, 3.0), -0.1),
+            ((1.0, 1.0, 3.0, 3.0), None),
+        )
+        for roi_bbox, padding_ratio in invalid_cases:
+            with self.subTest(roi_bbox=roi_bbox, padding_ratio=padding_ratio):
+                with self.assertRaises(ValueError):
+                    detector.detect_region(
+                        frame,
+                        roi_bbox=roi_bbox,
+                        preset=preset,
+                        padding_ratio=padding_ratio,
+                    )
+
+        with self.assertRaises(TypeError):
+            detector.detect_region(  # type: ignore[arg-type]
+                "not-a-frame",
+                roi_bbox=(1.0, 1.0, 3.0, 3.0),
+                preset=preset,
+            )
+
+    def test_region_search_restores_coordinates_deduplicates_and_keeps_metadata(self):
+        model = FakeModel(
+            [
+                FakeResult(
+                    FakeBoxes(
+                        xyxy=[[3.0, 1.0, 4.0, 3.0]],
+                        confidence=[0.8],
+                    ),
+                    orig_shape=(4, 4),
+                ),
+                FakeResult(
+                    FakeBoxes(
+                        xyxy=[[1.0, 1.0, 2.0, 3.0]],
+                        confidence=[0.7],
+                    ),
+                    orig_shape=(4, 4),
+                ),
+            ]
+        )
+        detector = YOLOEVisionDetector(prompts=("person",), model=model)
+        frame = RGBFrame(
+            camera_id="rig-search",
+            width=8,
+            height=6,
+            data=bytes(8 * 6 * 3),
+            timestamp_sec=8.5,
+        )
+
+        batch = detector.detect_region_search(
+            frame,
+            search_bbox=(1.0, 1.0, 7.0, 5.0),
+            preset=InferencePreset("person-search", ("person",), 0.1, 640),
+            config=RegionSearchConfig(
+                window_sizes=(4,),
+                overlap_ratio=0.5,
+                padding_ratio=0.0,
+                nms_iou=0.5,
+            ),
+        )
+
+        self.assertIsInstance(batch, DetectionBatch)
+        self.assertEqual(batch.camera_id, "rig-search")
+        self.assertEqual((batch.image_width, batch.image_height), (8, 6))
+        self.assertEqual(len(batch.detections), 1)
+        self.assertEqual(batch.detections[0].confidence, 0.8)
+        self.assertEqual(batch.detections[0].bbox, (4.0, 2.0, 5.0, 4.0))
+        self.assertEqual(len(model.predict_history), 2)
+        self.assertTrue(
+            all(call["source"].shape == (4, 4, 3) for call in model.predict_history)
+        )
+
+    def test_region_search_checks_window_budget_before_inference(self):
+        model = FakeModel(FakeResult(None))
+        detector = YOLOEVisionDetector(model=model)
+        frame = RGBFrame(
+            camera_id="rig-budget",
+            width=10,
+            height=10,
+            data=bytes(10 * 10 * 3),
+        )
+
+        with self.assertRaisesRegex(ValueError, "exceeding max_windows=15"):
+            detector.detect_region_search(
+                frame,
+                search_bbox=(0.0, 0.0, 10.0, 10.0),
+                preset=InferencePreset("person-search", ("person",), 0.1, 640),
+                config=RegionSearchConfig(
+                    window_sizes=(4,),
+                    overlap_ratio=0.5,
+                    padding_ratio=0.0,
+                    max_windows=15,
+                ),
+            )
+
+        self.assertEqual(model.predict_history, [])
+
+    def test_region_search_config_rejects_invalid_values(self):
+        invalid_configs = (
+            {"window_sizes": ()},
+            {"window_sizes": (160, 160)},
+            {"window_sizes": (0,)},
+            {"overlap_ratio": 1.0},
+            {"padding_ratio": -0.1},
+            {"nms_iou": 1.1},
+            {"max_windows": 0},
+        )
+        for values in invalid_configs:
+            with self.subTest(values=values):
+                with self.assertRaises(ValueError):
+                    RegionSearchConfig(**values)
+
+    def test_region_search_generates_multiple_scales_in_original_coordinates(self):
+        bounds = generate_region_search_bounds(
+            (2, 3, 8, 7),
+            RegionSearchConfig(
+                window_sizes=(4, 6),
+                overlap_ratio=0.5,
+                padding_ratio=0.0,
+            ),
+        )
+
+        self.assertEqual(
+            bounds,
+            (
+                (2, 3, 6, 7),
+                (4, 3, 8, 7),
+                (2, 3, 8, 7),
+            ),
         )
 
     def test_multi_camera_results_remain_separate(self):

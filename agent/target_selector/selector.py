@@ -5,10 +5,13 @@ applies multi-criteria scoring (label confidence, landmark proximity, situation 
 and computes ground-contact representative pixels for high-precision 3D back-projection.
 """
 
+import logging
 from dataclasses import dataclass
 from typing import List, Optional, Tuple, Sequence
 
 from agent.schemas import Detection, DetectionBatch, ParsedCommand, SelectedTarget, normalize_label
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -184,6 +187,51 @@ class TargetSelector:
         )
 
     @classmethod
+    def narrow_cameras(
+        cls,
+        parsed_command: ParsedCommand,
+        batches: Sequence[DetectionBatch]
+    ) -> Sequence[DetectionBatch]:
+        """Narrow down camera candidates based on the parsed landmark.
+        
+        If a landmark is specified, filters the candidate cameras to only those 
+        that detect the landmark in the lightweight vision pass. If the landmark
+        is not detected in any camera, falls back to the original full batches.
+        """
+        desired_landmark = normalize_label(parsed_command.landmark) if parsed_command.landmark else None
+        target_type = normalize_label(parsed_command.target) if parsed_command.target else None
+        
+        if not desired_landmark:
+            return batches
+            
+        # target-positive 카메라가 하나라도 있으면 기존 target 기반 selection을 그대로 사용
+        if target_type:
+            has_target = False
+            for batch in batches:
+                if batch.detections and any(normalize_label(det.label) == target_type for det in batch.detections):
+                    has_target = True
+                    break
+            if has_target:
+                return batches
+
+        narrowed = []
+        for batch in batches:
+            if not batch.detections:
+                continue
+            has_landmark = any(
+                normalize_label(det.label) == desired_landmark
+                for det in batch.detections
+            )
+            if has_landmark:
+                narrowed.append(batch)
+        
+        if not narrowed:
+            # Fallback to original batches if landmark is not found to avoid losing the target
+            return batches
+            
+        return narrowed
+
+    @classmethod
     def select_camera(
         cls,
         parsed_command: ParsedCommand,
@@ -195,7 +243,10 @@ class TargetSelector:
         best_reason = ""
         best_camera_id = ""
         
-        for batch in batches:
+        # 1. Landmark 기반 카메라 후보 축소 (Camera Narrowing)
+        narrowed_batches = cls.narrow_cameras(parsed_command, batches)
+        
+        for batch in narrowed_batches:
             if not batch.detections:
                 continue
                 
@@ -217,18 +268,34 @@ class TargetSelector:
             batch_highest_score = -2000.0
             batch_best_reason = ""
             
-            for t_cand in target_cands:
+            if not target_cands and desired_landmark and landmark_cands and landmark_cands[0] is not None:
+                # 타겟이 Lightweight에서 누락되었지만 랜드마크는 탐지된 경우의 Fallback 스코어 부여
+                # 실제 타겟 탐지 스코어보다는 낮지만, 아무것도 없는(-2000.0) 상태보다는 높게 설정
                 for l_cand in landmark_cands:
-                    score, reasons = cls.score_pair(t_cand, l_cand, parsed_command)
+                    score = (l_cand.confidence * 100.0) - 1000.0
                     if score > batch_highest_score:
                         batch_highest_score = score
-                        batch_best_reason = ", ".join(reasons)
+                        batch_best_reason = f"Target missing, fallback to landmark '{l_cand.label}' conf({round(l_cand.confidence, 2)})"
+            else:
+                for t_cand in target_cands:
+                    for l_cand in landmark_cands:
+                        score, reasons = cls.score_pair(t_cand, l_cand, parsed_command)
+                        if score > batch_highest_score:
+                            batch_highest_score = score
+                            batch_best_reason = ", ".join(reasons)
             
             if batch_highest_score > best_score:
                 best_score = batch_highest_score
                 best_batch = batch
                 best_reason = batch_best_reason
                 best_camera_id = batch.camera_id
+            elif batch_highest_score == best_score and batch_highest_score > -2000.0:
+                # Tie bias 로깅: 동일 점수 발생 시 기존대로 첫 번째 카메라가 유지됨을 명시
+                logger.debug(
+                    "CameraSelector tie bias: camera_id=%s has same score %.2f as best_camera_id=%s. "
+                    "Keeping %s as deterministic fallback.",
+                    batch.camera_id, batch_highest_score, best_camera_id, best_camera_id
+                )
                 
         if best_batch is None:
             return None

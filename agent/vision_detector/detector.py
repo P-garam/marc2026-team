@@ -5,6 +5,8 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 from importlib import import_module
+import logging
+import math
 import os
 from pathlib import Path
 from time import perf_counter
@@ -14,8 +16,10 @@ from agent.schemas import DetectionBatch as CommonDetectionBatch
 
 from .image_adapter import RGBFrame
 from .tiling import (
+    RegionSearchConfig,
     TiledInferenceConfig,
     deduplicate_detections,
+    generate_region_search_bounds,
     generate_tile_bounds,
     offset_detection,
 )
@@ -26,6 +30,8 @@ from .types import DetectionBatch as VisionDetectionBatch
 # The Stage 1 runtime must never install packages or access GitHub implicitly.
 # Ultralytics reads this variable when its utility module is first imported.
 os.environ["YOLO_AUTOINSTALL"] = "false"
+
+LOGGER = logging.getLogger(__name__)
 
 
 DEFAULT_MODEL_PATH = Path("models/yoloe-26n-seg.pt")
@@ -97,6 +103,32 @@ class InferencePreset:
         """Return the shared target label for a visual prompt label."""
 
         return dict(self.label_aliases).get(model_label, model_label)
+
+
+@dataclass(frozen=True)
+class VisionInferenceTiming:
+    """Prompt activation and prediction timings for the latest Vision call."""
+
+    preset_name: str
+    prompts: tuple[str, ...]
+    prompt_changed: bool
+    embedding_cache_hit: Optional[bool]
+    embedding_ms: float
+    set_classes_ms: float
+    predict_ms: float
+    total_ms: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "preset_name": self.preset_name,
+            "prompts": list(self.prompts),
+            "prompt_changed": self.prompt_changed,
+            "embedding_cache_hit": self.embedding_cache_hit,
+            "embedding_ms": self.embedding_ms,
+            "set_classes_ms": self.set_classes_ms,
+            "predict_ms": self.predict_ms,
+            "total_ms": self.total_ms,
+        }
 
 
 DEFAULT_LIGHTWEIGHT_PRESET = InferencePreset(
@@ -188,6 +220,74 @@ def _restore_bbox(
     return restored
 
 
+def _region_bounds(
+    roi_bbox: Sequence[float],
+    *,
+    frame_width: int,
+    frame_height: int,
+    padding_ratio: float,
+) -> tuple[int, int, int, int]:
+    """Expand and clamp one original-frame ROI to integer crop bounds."""
+
+    try:
+        values = tuple(float(value) for value in roi_bbox)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("roi_bbox must contain four finite numbers") from exc
+    if len(values) != 4 or not all(math.isfinite(value) for value in values):
+        raise ValueError("roi_bbox must contain four finite numbers")
+
+    try:
+        padding = float(padding_ratio)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("padding_ratio must be finite and non-negative") from exc
+    if not math.isfinite(padding) or padding < 0.0:
+        raise ValueError("padding_ratio must be finite and non-negative")
+
+    x1, y1, x2, y2 = values
+    if x2 <= x1 or y2 <= y1:
+        raise ValueError("roi_bbox must satisfy x1 < x2 and y1 < y2")
+
+    pad_x = (x2 - x1) * padding
+    pad_y = (y2 - y1) * padding
+    left = max(0, min(frame_width, math.floor(x1 - pad_x)))
+    top = max(0, min(frame_height, math.floor(y1 - pad_y)))
+    right = max(0, min(frame_width, math.ceil(x2 + pad_x)))
+    bottom = max(0, min(frame_height, math.ceil(y2 + pad_y)))
+    if right <= left or bottom <= top:
+        raise ValueError("expanded roi_bbox does not overlap the frame")
+    return left, top, right, bottom
+
+
+def _clamp_detection_to_frame(
+    detection: VisionDetection,
+    *,
+    frame_width: int,
+    frame_height: int,
+) -> VisionDetection:
+    """Clamp a remapped region detection to original CCTV frame bounds."""
+
+    x1, y1, x2, y2 = detection.bbox
+    representative = detection.representative_pixel
+    if representative is not None:
+        representative = (
+            max(0.0, min(float(frame_width), representative[0])),
+            max(0.0, min(float(frame_height), representative[1])),
+        )
+    return VisionDetection(
+        label=detection.label,
+        confidence=detection.confidence,
+        bbox=(
+            max(0.0, min(float(frame_width), x1)),
+            max(0.0, min(float(frame_height), y1)),
+            max(0.0, min(float(frame_width), x2)),
+            max(0.0, min(float(frame_height), y2)),
+        ),
+        representative_pixel=representative,
+        prompt=detection.prompt,
+        mask_rle=detection.mask_rle,
+    )
+
+
 class YOLOEVisionDetector:
     """Run YOLOE-26N-Seg and return the shared Stage 1 contract.
 
@@ -231,6 +331,8 @@ class YOLOEVisionDetector:
         self._model = model
         self._model_was_injected = model is not None
         self._active_prompts: Optional[tuple[str, ...]] = None
+        self._prompt_embedding_cache: dict[tuple[str, ...], Any] = {}
+        self.last_timing: Optional[VisionInferenceTiming] = None
 
     def _load_model(self) -> Any:
         checkpoint = self.model_path.resolve()
@@ -259,6 +361,69 @@ class YOLOEVisionDetector:
         if self._model is None:
             self._model = self._load_model()
         return self._model
+
+    @staticmethod
+    def _cache_embedding(embedding: Any) -> Any:
+        """Keep a small CPU copy so cached prompt states survive device moves."""
+
+        cached = embedding
+        for operation in ("detach", "cpu", "clone"):
+            method = getattr(cached, operation, None)
+            if method is not None:
+                cached = method()
+        return cached
+
+    @staticmethod
+    def _embedding_for_model(model: Any, embedding: Any) -> Any:
+        """Move one cached embedding onto the model device when supported."""
+
+        move = getattr(embedding, "to", None)
+        parameters = getattr(getattr(model, "model", None), "parameters", None)
+        if move is None or parameters is None:
+            return embedding
+        try:
+            device = next(parameters()).device
+        except (StopIteration, TypeError):
+            return embedding
+        return move(device)
+
+    def _activate_prompts(
+        self,
+        model: Any,
+        prompts: tuple[str, ...],
+    ) -> tuple[bool, Optional[bool], float, float]:
+        """Install prompt classes, reusing public YOLOE text embeddings."""
+
+        if self._active_prompts == prompts:
+            return False, None, 0.0, 0.0
+
+        cache_hit: Optional[bool] = None
+        embedding_ms = 0.0
+        embeddings = None
+        get_text_pe = getattr(model, "get_text_pe", None)
+        if get_text_pe is not None:
+            cache_hit = prompts in self._prompt_embedding_cache
+            if cache_hit:
+                embeddings = self._embedding_for_model(
+                    model,
+                    self._prompt_embedding_cache[prompts],
+                )
+            else:
+                embedding_started = perf_counter()
+                embeddings = get_text_pe(list(prompts))
+                embedding_ms = (perf_counter() - embedding_started) * 1000.0
+                self._prompt_embedding_cache[prompts] = self._cache_embedding(
+                    embeddings
+                )
+
+        set_classes_started = perf_counter()
+        if embeddings is None:
+            model.set_classes(list(prompts))
+        else:
+            model.set_classes(list(prompts), embeddings)
+        set_classes_ms = (perf_counter() - set_classes_started) * 1000.0
+        self._active_prompts = prompts
+        return True, cache_hit, embedding_ms, set_classes_ms
 
     def detect(
         self,
@@ -340,6 +505,144 @@ class YOLOEVisionDetector:
             preset=preset,
             config=config,
         ).to_common()
+
+    def detect_region(
+        self,
+        frame: RGBFrame,
+        roi_bbox: Sequence[float],
+        preset: InferencePreset,
+        padding_ratio: float = 0.25,
+    ) -> CommonDetectionBatch:
+        """Infer inside one landmark ROI and return original-frame coordinates.
+
+        ``roi_bbox`` uses the original CCTV frame's ``(x1, y1, x2, y2)``
+        coordinates.  The crop is expanded, clamped to the frame, and inferred
+        independently.  Returned boxes are offset back to the original frame;
+        the common batch retains the input frame's camera ID and full width and
+        height.  Landmark reasoning and camera selection remain the caller's
+        responsibility.
+        """
+
+        return self.detect_local_region(
+            frame=frame,
+            roi_bbox=roi_bbox,
+            preset=preset,
+            padding_ratio=padding_ratio,
+        ).to_common()
+
+    def detect_region_search(
+        self,
+        frame: RGBFrame,
+        search_bbox: Sequence[float],
+        preset: InferencePreset,
+        config: Optional[RegionSearchConfig] = None,
+    ) -> CommonDetectionBatch:
+        """Search one caller-selected region with overlapping crop inference.
+
+        ``search_bbox`` is expressed in original CCTV coordinates.  Vision
+        performs no camera or landmark reasoning; it only expands and covers
+        the supplied region according to ``config``.  Every returned bbox is
+        restored to the original frame and the existing common batch contract
+        is preserved.
+        """
+
+        return self.detect_local_region_search(
+            frame=frame,
+            search_bbox=search_bbox,
+            preset=preset,
+            config=config,
+        ).to_common()
+
+    def detect_local_region(
+        self,
+        frame: RGBFrame,
+        roi_bbox: Sequence[float],
+        preset: InferencePreset,
+        padding_ratio: float = 0.25,
+    ) -> VisionDetectionBatch:
+        """Run one ROI while retaining Vision-only diagnostic metadata."""
+
+        if not isinstance(frame, RGBFrame):
+            raise TypeError("region detection requires an RGBFrame")
+        left, top, right, bottom = _region_bounds(
+            roi_bbox,
+            frame_width=frame.width,
+            frame_height=frame.height,
+            padding_ratio=padding_ratio,
+        )
+        crop_rgb = frame.to_ndarray()[top:bottom, left:right, :].copy()
+        crop_frame = RGBFrame(
+            camera_id=frame.camera_id,
+            width=right - left,
+            height=bottom - top,
+            data=crop_rgb.tobytes(),
+            timestamp_sec=frame.timestamp_sec,
+        )
+        crop_batch = self.detect_local_with_preset(crop_frame, preset)
+        remapped = tuple(
+            _clamp_detection_to_frame(
+                offset_detection(detection, left, top),
+                frame_width=frame.width,
+                frame_height=frame.height,
+            )
+            for detection in crop_batch.detections
+        )
+        return VisionDetectionBatch(
+            source_id=frame.camera_id,
+            image_width=frame.width,
+            image_height=frame.height,
+            detections=deduplicate_detections(remapped, 0.50),
+            model_name=crop_batch.model_name,
+            inference_ms=crop_batch.inference_ms,
+            timestamp_sec=frame.timestamp_sec,
+        )
+
+    def detect_local_region_search(
+        self,
+        frame: RGBFrame,
+        search_bbox: Sequence[float],
+        preset: InferencePreset,
+        config: Optional[RegionSearchConfig] = None,
+    ) -> VisionDetectionBatch:
+        """Search one region while retaining Vision-only diagnostics."""
+
+        if not isinstance(frame, RGBFrame):
+            raise TypeError("region search requires an RGBFrame")
+        selected_config = config or RegionSearchConfig()
+        region_bounds = _region_bounds(
+            search_bbox,
+            frame_width=frame.width,
+            frame_height=frame.height,
+            padding_ratio=selected_config.padding_ratio,
+        )
+        windows = generate_region_search_bounds(region_bounds, selected_config)
+
+        detections: list[VisionDetection] = []
+        inference_ms = 0.0
+        model_name: Optional[str] = None
+        for window in windows:
+            batch = self.detect_local_region(
+                frame=frame,
+                roi_bbox=window,
+                preset=preset,
+                padding_ratio=0.0,
+            )
+            inference_ms += batch.inference_ms or 0.0
+            model_name = model_name or batch.model_name
+            detections.extend(batch.detections)
+
+        return VisionDetectionBatch(
+            source_id=frame.camera_id,
+            image_width=frame.width,
+            image_height=frame.height,
+            detections=deduplicate_detections(
+                detections,
+                selected_config.nms_iou,
+            ),
+            model_name=model_name,
+            inference_ms=round(inference_ms, 3),
+            timestamp_sec=frame.timestamp_sec,
+        )
 
     def detect_local_tiled(
         self,
@@ -439,15 +742,14 @@ class YOLOEVisionDetector:
             original_shape = None
 
         model = self._get_model()
-        if self._active_prompts != preset.prompts:
-            if self._model_was_injected:
-                model.set_classes(list(preset.prompts))
-            else:
-                # YOLOE resolves its MobileCLIP asset while prompt classes are
-                # installed, so keep this call beside the offline checkpoint.
-                with _working_directory(self.model_path.resolve().parent):
-                    model.set_classes(list(preset.prompts))
-            self._active_prompts = preset.prompts
+        if self._model_was_injected:
+            activation = self._activate_prompts(model, preset.prompts)
+        else:
+            # YOLOE resolves its MobileCLIP asset while prompt embeddings are
+            # generated, so keep cold-cache activation beside the checkpoint.
+            with _working_directory(self.model_path.resolve().parent):
+                activation = self._activate_prompts(model, preset.prompts)
+        prompt_changed, cache_hit, embedding_ms, set_classes_ms = activation
 
         started = perf_counter()
         results = model.predict(
@@ -457,7 +759,30 @@ class YOLOEVisionDetector:
             device=self.device,
             verbose=False,
         )
-        elapsed_ms = (perf_counter() - started) * 1000.0
+        predict_ms = (perf_counter() - started) * 1000.0
+        timing = VisionInferenceTiming(
+            preset_name=preset.name,
+            prompts=preset.prompts,
+            prompt_changed=prompt_changed,
+            embedding_cache_hit=cache_hit,
+            embedding_ms=round(embedding_ms, 3),
+            set_classes_ms=round(set_classes_ms, 3),
+            predict_ms=round(predict_ms, 3),
+            total_ms=round(embedding_ms + set_classes_ms + predict_ms, 3),
+        )
+        self.last_timing = timing
+        log = LOGGER.info if prompt_changed else LOGGER.debug
+        log(
+            "vision timing preset=%s prompt_changed=%s embedding_cache_hit=%s "
+            "embedding_ms=%.3f set_classes_ms=%.3f predict_ms=%.3f total_ms=%.3f",
+            timing.preset_name,
+            timing.prompt_changed,
+            timing.embedding_cache_hit,
+            timing.embedding_ms,
+            timing.set_classes_ms,
+            timing.predict_ms,
+            timing.total_ms,
+        )
         if not results:
             raise RuntimeError("YOLOE returned no result object")
 
@@ -506,6 +831,6 @@ class YOLOEVisionDetector:
             image_height=height,
             detections=tuple(detections),
             model_name="YOLOE-26N-Seg",
-            inference_ms=round(elapsed_ms, 3),
+            inference_ms=timing.predict_ms,
             timestamp_sec=timestamp_sec,
         )

@@ -1,13 +1,9 @@
-"""Stage 1 orchestration helpers (Mock E2E + future runtime wiring).
+"""Stage 1 orchestration helpers (Mock E2E + shared select/transform wiring).
 
 This module wires Parser → Selector → CT → Result Builder without depending on
-ROS or MARCClient. Runtime code should inject:
-
-- ``pose_provider`` from ``make_runtime_pose_provider(node=..., client=...)``
-- ``intrinsics`` from ``intrinsics_from_camera_info(client.get_cctv_info(...))``
-- CCTV frames / DetectionBatches from Vision on real images
-
-Those runtime pieces are intentionally not implemented here.
+ROS or MARCClient. For the full R02 runtime path (real CCTV / Vision /
+``make_runtime_pose_provider`` / MARCClient submit), use
+``agent.stage1_runtime.Stage1RuntimePipeline``.
 """
 
 from __future__ import annotations

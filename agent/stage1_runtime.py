@@ -1,0 +1,1257 @@
+"""Stage 1 runtime orchestration for MARC R02.
+
+Wires real Mission → Parser → CCTV Vision → Selector → CT → Builder.
+
+ROS / YOLO / MARCClient are injected at construction time so unit tests can
+exercise the same control flow with fixtures.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable, List, Optional, Sequence
+
+from marc_sdk.types import GroundingResult, Mission
+
+from agent.command_parser.parser import CommandParser
+from agent.coordinate_transformer import (
+    CameraIntrinsics,
+    CameraPoseProvider,
+    intrinsics_from_camera_info,
+    make_runtime_pose_provider,
+    transform_selected_target,
+)
+from agent.result_builder import ResultBuildError, build_grounding_result
+from agent.schemas import Detection, DetectionBatch, ParsedCommand, normalize_label
+from agent.target_selector.selector import CameraSelection, TargetSelector
+from agent.vision_detector import (
+    RGBFrame,
+    ROSImageAdapter,
+    YOLOEVisionDetector,
+    landmark_rescue_preset,
+    target_rescue_preset,
+)
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class Stage1Timings:
+    """Wall-clock milliseconds for each Stage 1 step."""
+
+    parser_ms: float = 0.0
+    lightweight_ms: float = 0.0
+    select_camera_ms: float = 0.0
+    mug_fresh_frame_ms: float = 0.0
+    refreshed_lightweight_ms: float = 0.0
+    mug_camera_rescue_ms: float = 0.0
+    target_camera_rescue_ms: float = 0.0
+    precise_ms: float = 0.0
+    select_target_ms: float = 0.0
+    ct_ms: float = 0.0
+    builder_ms: float = 0.0
+    total_ms: float = 0.0
+
+
+@dataclass
+class Stage1RunTrace:
+    """Diagnostic snapshot for one Stage 1 mission (safe to log; no secrets)."""
+
+    command: str
+    round: Optional[int] = None
+    total_rounds: Optional[int] = None
+    parsed_target: Optional[str] = None
+    parsed_landmark: Optional[str] = None
+    parsed_relation: Optional[str] = None
+    lightweight_camera_count: int = 0
+    selected_camera_id: Optional[str] = None
+    precise_detection_count: int = 0
+    selected_target_label: Optional[str] = None
+    selected_landmark_label: Optional[str] = None
+    representative_pixel: Optional[tuple] = None
+    target_source: Optional[str] = None
+    anchor_source: Optional[str] = None
+    target_is_fallback: Optional[bool] = None
+    anchor_is_fallback: Optional[bool] = None
+    target_coord: Optional[List[float]] = None
+    anchor_coord: Optional[List[float]] = None
+    mug_camera_rescue_calls: int = 0
+    used_mug_camera_rescue: bool = False
+    mug_fresh_frame_calls: int = 0
+    mug_refreshed_lightweight_calls: int = 0
+    used_refreshed_lightweight: bool = False
+    mug_rescue_calls: int = 0
+    used_mug_rescue: bool = False
+    target_camera_rescue_calls: int = 0
+    used_target_camera_rescue: bool = False
+    target_rescue_calls: int = 0
+    used_target_rescue: bool = False
+    landmark_rescue_calls: int = 0
+    used_landmark_rescue: bool = False
+    timings: Stage1Timings = field(default_factory=Stage1Timings)
+    failure: Optional[str] = None
+    result: Optional[GroundingResult] = None
+
+
+FrameProvider = Callable[[Any], Sequence[RGBFrame]]
+PreciseFrameProvider = Callable[[Any, str], RGBFrame]
+IntrinsicsProvider = Callable[[Any, str], CameraIntrinsics]
+LightweightVisionFn = Callable[[Sequence[RGBFrame]], Sequence[DetectionBatch]]
+PreciseVisionFn = Callable[[RGBFrame], DetectionBatch]
+MugRescueVisionFn = Callable[[RGBFrame], DetectionBatch]
+MugCameraRescueVisionFn = Callable[[Sequence[RGBFrame]], Sequence[DetectionBatch]]
+LandmarkRescueVisionFn = Callable[[RGBFrame], DetectionBatch]
+TargetRescueVisionFn = Callable[[RGBFrame], DetectionBatch]
+TargetCameraRescueVisionFn = Callable[[Sequence[RGBFrame]], Sequence[DetectionBatch]]
+
+
+def _detection_detail(batch: DetectionBatch) -> list[tuple[str, str, float]]:
+    """Concise (canonical, raw, confidence) tuples for smoke logs."""
+    return [
+        (normalize_label(det.label), det.label, round(float(det.confidence), 3))
+        for det in batch.detections
+    ]
+
+
+def collect_cctv_frames(client: Any) -> List[RGBFrame]:
+    """Convert latest MARCClient CCTV images into ``RGBFrame`` inputs (one-shot)."""
+    camera_ids = list(client.list_cctv() or [])
+    frames: List[RGBFrame] = []
+    missing: List[str] = []
+    for camera_id in camera_ids:
+        message = client.get_cctv_image(camera_id)
+        if message is None:
+            missing.append(camera_id)
+            continue
+        frames.append(ROSImageAdapter.from_message(message, camera_id))
+    if missing:
+        logger.warning("CCTV images missing for cameras=%s", missing)
+    if not frames:
+        raise ResultBuildError(
+            "no CCTV RGB frames available from MARCClient",
+            which="cctv",
+        )
+    return frames
+
+
+def wait_for_cctv_frames(
+    client: Any,
+    timeout_s: float = 8.0,
+    poll_interval_s: float = 0.1,
+    *,
+    monotonic: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> List[RGBFrame]:
+    """Wait briefly for CCTV discovery and first Image callbacks.
+
+    ``marc_sdk`` pre-subscribes from READY-phase ``ground_height`` topics on a
+    2.0s steady-clock timer, then caches frames after the first Image message.
+    Default timeout (8s) covers late Isaac first-frame publication after stream
+    activation; returns as soon as every discovered camera has a frame.
+
+    On timeout, preserves ``collect_cctv_frames`` semantics: return whatever
+    frames are already available, or raise ``ResultBuildError(which="cctv")``
+    when none are ready.
+    """
+    if timeout_s < 0.0:
+        raise ValueError("timeout_s must be non-negative")
+    if poll_interval_s <= 0.0:
+        raise ValueError("poll_interval_s must be positive")
+
+    started = monotonic()
+    logger.info(
+        "CCTV warm-up: waiting up to %.1fs for discovered cameras and first frames",
+        timeout_s,
+    )
+
+    while True:
+        elapsed = monotonic() - started
+        camera_ids = list(client.list_cctv() or [])
+        if camera_ids:
+            frames: List[RGBFrame] = []
+            missing: List[str] = []
+            for camera_id in camera_ids:
+                message = client.get_cctv_image(camera_id)
+                if message is None:
+                    missing.append(camera_id)
+                    continue
+                frames.append(ROSImageAdapter.from_message(message, camera_id))
+            if frames and not missing:
+                waited_ms = (monotonic() - started) * 1000.0
+                logger.info(
+                    "CCTV warm-up ready cameras=%d waited_ms=%.1f",
+                    len(frames),
+                    waited_ms,
+                )
+                return frames
+
+        if elapsed >= timeout_s:
+            break
+        remaining = timeout_s - elapsed
+        sleep(min(poll_interval_s, remaining))
+
+    camera_ids = list(client.list_cctv() or [])
+    available: List[str] = []
+    missing: List[str] = []
+    for camera_id in camera_ids:
+        if client.get_cctv_image(camera_id) is None:
+            missing.append(camera_id)
+        else:
+            available.append(camera_id)
+    logger.warning(
+        "CCTV warm-up timeout after %.1fs available=%s missing=%s",
+        timeout_s,
+        available,
+        missing,
+    )
+    # One-shot collection: partial frames OK; zero frames → same cctv error.
+    return collect_cctv_frames(client)
+
+
+def fetch_precise_frame(client: Any, camera_id: str) -> RGBFrame:
+    message = client.get_cctv_image(camera_id)
+    if message is None:
+        raise ResultBuildError(
+            f"precise CCTV image unavailable for camera_id={camera_id!r}",
+            which="cctv",
+        )
+    return ROSImageAdapter.from_message(message, camera_id)
+
+
+def fetch_intrinsics(client: Any, camera_id: str) -> CameraIntrinsics:
+    info = client.get_cctv_info(camera_id)
+    if info is None:
+        raise ResultBuildError(
+            f"CameraInfo unavailable for camera_id={camera_id!r}",
+            which="intrinsics",
+        )
+    return intrinsics_from_camera_info(info)
+
+
+class Stage1RuntimePipeline:
+    """End-to-end Stage 1 pipeline used by the participant runtime."""
+
+    def __init__(
+        self,
+        *,
+        detector: Optional[YOLOEVisionDetector] = None,
+        pose_provider: Optional[CameraPoseProvider] = None,
+        frame_provider: Optional[FrameProvider] = None,
+        precise_frame_provider: Optional[PreciseFrameProvider] = None,
+        intrinsics_provider: Optional[IntrinsicsProvider] = None,
+        lightweight_vision: Optional[LightweightVisionFn] = None,
+        precise_vision: Optional[PreciseVisionFn] = None,
+        mug_rescue_vision: Optional[MugRescueVisionFn] = None,
+        mug_camera_rescue_vision: Optional[MugCameraRescueVisionFn] = None,
+        landmark_rescue_vision: Optional[LandmarkRescueVisionFn] = None,
+        target_rescue_vision: Optional[TargetRescueVisionFn] = None,
+        target_camera_rescue_vision: Optional[TargetCameraRescueVisionFn] = None,
+    ) -> None:
+        self._detector = detector
+        self._pose_provider = pose_provider
+        # Production default waits for SDK CCTV discovery / first Image cache.
+        # Explicit frame_provider injection (tests) bypasses warm-up entirely.
+        self._frame_provider = frame_provider or wait_for_cctv_frames
+        self._precise_frame_provider = precise_frame_provider or fetch_precise_frame
+        self._intrinsics_provider = intrinsics_provider or fetch_intrinsics
+        self._lightweight_vision = lightweight_vision
+        self._precise_vision = precise_vision
+        self._mug_rescue_vision = mug_rescue_vision
+        self._mug_camera_rescue_vision = mug_camera_rescue_vision
+        self._landmark_rescue_vision = landmark_rescue_vision
+        self._target_rescue_vision = target_rescue_vision
+        self._target_camera_rescue_vision = target_camera_rescue_vision
+        self.last_trace: Optional[Stage1RunTrace] = None
+
+    @staticmethod
+    def _sync_mug_trace_aliases(trace: Stage1RunTrace, parsed: ParsedCommand) -> None:
+        """Keep legacy mug trace fields aligned when the requested target is mug."""
+        if normalize_label(parsed.target) != "mug":
+            return
+        trace.mug_camera_rescue_calls = trace.target_camera_rescue_calls
+        trace.used_mug_camera_rescue = trace.used_target_camera_rescue
+        trace.mug_rescue_calls = trace.target_rescue_calls
+        trace.used_mug_rescue = trace.used_target_rescue
+        trace.timings.mug_camera_rescue_ms = trace.timings.target_camera_rescue_ms
+
+    @classmethod
+    def from_connected_client(
+        cls,
+        client: Any,
+        *,
+        detector: Optional[YOLOEVisionDetector] = None,
+    ) -> "Stage1RuntimePipeline":
+        """Build a pipeline after ``MARCClient.connect()`` (node must exist)."""
+        node = getattr(client, "node", None)
+        if node is None:
+            raise ResultBuildError(
+                "MARCClient.node is unavailable; call connect() first",
+                which="runtime",
+            )
+        provider = make_runtime_pose_provider(node=node, client=client)
+        return cls(
+            detector=detector or YOLOEVisionDetector(),
+            pose_provider=provider,
+        )
+
+    def _ensure_detector(self) -> YOLOEVisionDetector:
+        if self._detector is None:
+            self._detector = YOLOEVisionDetector()
+        return self._detector
+
+    def _run_lightweight(self, frames: Sequence[RGBFrame]) -> Sequence[DetectionBatch]:
+        if self._lightweight_vision is not None:
+            return self._lightweight_vision(frames)
+        detector = self._ensure_detector()
+        return detector.detect_many(frames, mode="lightweight")
+
+    def _run_precise(self, frame: RGBFrame) -> DetectionBatch:
+        if self._precise_vision is not None:
+            return self._precise_vision(frame)
+        detector = self._ensure_detector()
+        return detector.detect_precise(frame)
+
+    def _run_target_rescue(self, frame: RGBFrame, target: str) -> DetectionBatch:
+        """Run opt-in targeted preset for ``parsed.target`` on one precise frame."""
+        if self._target_rescue_vision is not None:
+            return self._target_rescue_vision(frame)
+        if self._mug_rescue_vision is not None:
+            return self._mug_rescue_vision(frame)
+        preset = target_rescue_preset(target)
+        detector = self._ensure_detector()
+        return detector.detect_local_with_preset(frame, preset).to_common()
+
+    def _run_mug_rescue(self, frame: RGBFrame) -> DetectionBatch:
+        """Backward-compatible alias for mug targeted rescue."""
+        return self._run_target_rescue(frame, "mug")
+
+    def _run_target_camera_rescue(
+        self, frames: Sequence[RGBFrame], target: str
+    ) -> Sequence[DetectionBatch]:
+        """Run targeted preset once across the given CCTV frame subset."""
+        if self._target_camera_rescue_vision is not None:
+            return self._target_camera_rescue_vision(frames)
+        if self._mug_camera_rescue_vision is not None:
+            return self._mug_camera_rescue_vision(frames)
+        if self._target_rescue_vision is not None:
+            return [self._target_rescue_vision(frame) for frame in frames]
+        if self._mug_rescue_vision is not None:
+            return [self._mug_rescue_vision(frame) for frame in frames]
+        preset = target_rescue_preset(target)
+        detector = self._ensure_detector()
+        return [
+            detector.detect_local_with_preset(frame, preset).to_common()
+            for frame in frames
+        ]
+
+    def _run_mug_camera_rescue(
+        self, frames: Sequence[RGBFrame]
+    ) -> Sequence[DetectionBatch]:
+        """Backward-compatible alias for mug camera-selection rescue."""
+        return self._run_target_camera_rescue(frames, "mug")
+
+    def _run_landmark_rescue(self, frame: RGBFrame, landmark: str) -> DetectionBatch:
+        """Run opt-in landmark preset on one already-selected precise frame."""
+        if self._landmark_rescue_vision is not None:
+            return self._landmark_rescue_vision(frame)
+        preset = landmark_rescue_preset(landmark)
+        detector = self._ensure_detector()
+        return detector.detect_local_with_preset(frame, preset).to_common()
+
+    @staticmethod
+    def _landmark_candidate_camera_ids(
+        parsed: Any,
+        batches: Sequence[DetectionBatch],
+    ) -> List[str]:
+        """Cameras whose refreshed Lightweight saw the parsed landmark (order preserved)."""
+        landmark_raw = getattr(parsed, "landmark", None)
+        landmark = normalize_label(landmark_raw) if landmark_raw else ""
+        if not landmark or landmark == "unknown":
+            return []
+        candidates: List[str] = []
+        for batch in batches:
+            for det in batch.detections:
+                if normalize_label(det.label) == landmark:
+                    candidates.append(batch.camera_id)
+                    break
+        return candidates
+
+    @staticmethod
+    def _frames_for_camera_ids(
+        frames: Sequence[RGBFrame],
+        camera_ids: Sequence[str],
+    ) -> List[RGBFrame]:
+        by_id = {frame.camera_id: frame for frame in frames}
+        return [by_id[camera_id] for camera_id in camera_ids if camera_id in by_id]
+
+    @staticmethod
+    def _combine_same_camera_batches(
+        primary: DetectionBatch,
+        secondary: DetectionBatch,
+    ) -> DetectionBatch:
+        """Keep primary frame metadata; append secondary detections (same camera).
+
+        Used so mug rescue detections can re-enter ``select_target`` /
+        ``select_camera`` without dropping landmark detections already found.
+        """
+        if primary.camera_id != secondary.camera_id:
+            raise ResultBuildError(
+                "cannot combine DetectionBatch from different cameras: "
+                f"{primary.camera_id!r} != {secondary.camera_id!r}",
+                which="camera_id",
+            )
+        return DetectionBatch(
+            camera_id=primary.camera_id,
+            image_width=primary.image_width,
+            image_height=primary.image_height,
+            detections=tuple(primary.detections) + tuple(secondary.detections),
+        )
+
+    @staticmethod
+    def _batch_has_canonical_landmark(
+        batch: DetectionBatch,
+        desired_landmark: str,
+    ) -> bool:
+        return any(
+            normalize_label(det.label) == desired_landmark for det in batch.detections
+        )
+
+    @classmethod
+    def _append_landmark_only_from_batch(
+        cls,
+        precise_batch: DetectionBatch,
+        source_batch: DetectionBatch,
+        desired: str,
+    ) -> tuple[DetectionBatch, int]:
+        """Merge only detections whose canonical label matches ``desired``."""
+        if source_batch.camera_id != precise_batch.camera_id:
+            raise ResultBuildError(
+                "landmark merge camera_id mismatch: "
+                f"source={source_batch.camera_id!r} precise={precise_batch.camera_id!r}",
+                which="camera_id",
+            )
+        if (
+            precise_batch.image_width is not None
+            and source_batch.image_width is not None
+            and precise_batch.image_width != source_batch.image_width
+        ) or (
+            precise_batch.image_height is not None
+            and source_batch.image_height is not None
+            and precise_batch.image_height != source_batch.image_height
+        ):
+            raise ResultBuildError(
+                "landmark merge image size mismatch: "
+                f"precise=({precise_batch.image_width}x{precise_batch.image_height}) "
+                f"source=({source_batch.image_width}x{source_batch.image_height})",
+                which="frame",
+            )
+
+        landmark_dets: List[Detection] = []
+        for det in source_batch.detections:
+            if normalize_label(det.label) != desired:
+                continue
+            if det.camera_id != precise_batch.camera_id:
+                raise ResultBuildError(
+                    "landmark detection camera_id mismatch: "
+                    f"detection={det.camera_id!r} precise={precise_batch.camera_id!r}",
+                    which="camera_id",
+                )
+            landmark_dets.append(det)
+
+        if not landmark_dets:
+            return precise_batch, 0
+
+        landmark_only = DetectionBatch(
+            camera_id=precise_batch.camera_id,
+            image_width=source_batch.image_width,
+            image_height=source_batch.image_height,
+            detections=tuple(landmark_dets),
+        )
+        combined = cls._combine_same_camera_batches(precise_batch, landmark_only)
+        return combined, len(landmark_dets)
+
+    @classmethod
+    def _append_selected_lightweight_landmark(
+        cls,
+        precise_batch: DetectionBatch,
+        camera_selection: CameraSelection,
+        parsed: ParsedCommand,
+    ) -> tuple[DetectionBatch, int]:
+        """Append landmark-only evidence from CameraSelection's LW batch if missing.
+
+        Uses ``camera_selection.detection_batch`` — the exact batch
+        ``select_camera`` scored — not a wholesale Lightweight merge.
+        Returns ``(batch, detections_added)``.
+        """
+        if not parsed.landmark:
+            return precise_batch, 0
+        desired = normalize_label(parsed.landmark)
+        if not desired:
+            return precise_batch, 0
+        if cls._batch_has_canonical_landmark(precise_batch, desired):
+            return precise_batch, 0
+
+        lw_batch = camera_selection.detection_batch
+        if lw_batch.camera_id != camera_selection.camera_id:
+            raise ResultBuildError(
+                "CameraSelection detection_batch camera_id mismatch: "
+                f"batch={lw_batch.camera_id!r} selection={camera_selection.camera_id!r}",
+                which="camera_id",
+            )
+        if lw_batch.camera_id != precise_batch.camera_id:
+            raise ResultBuildError(
+                "lightweight landmark fallback camera_id mismatch: "
+                f"lightweight={lw_batch.camera_id!r} precise={precise_batch.camera_id!r}",
+                which="camera_id",
+            )
+
+        combined, added = cls._append_landmark_only_from_batch(
+            precise_batch, lw_batch, desired
+        )
+        if added:
+            logger.info(
+                "landmark fallback source=lightweight camera_id=%s landmark=%s "
+                "detections_added=%d",
+                precise_batch.camera_id,
+                desired,
+                added,
+            )
+        return combined, added
+
+    def _try_targeted_landmark_rescue(
+        self,
+        precise_batch: DetectionBatch,
+        precise_frame: RGBFrame,
+        parsed: ParsedCommand,
+        trace: Stage1RunTrace,
+        timings: Stage1Timings,
+    ) -> tuple[DetectionBatch, int]:
+        """One-shot targeted open-vocab pass when requested landmark is still missing."""
+        if not parsed.landmark:
+            return precise_batch, 0
+        desired = normalize_label(parsed.landmark)
+        if not desired:
+            return precise_batch, 0
+        if self._batch_has_canonical_landmark(precise_batch, desired):
+            return precise_batch, 0
+        if trace.landmark_rescue_calls > 0:
+            return precise_batch, 0
+
+        logger.info(
+            "landmark rescue start camera_id=%s landmark=%s",
+            precise_batch.camera_id,
+            desired,
+        )
+        try:
+            t_rescue = time.perf_counter()
+            rescue_batch = self._run_landmark_rescue(precise_frame, parsed.landmark)
+            timings.precise_ms += (time.perf_counter() - t_rescue) * 1000.0
+            trace.landmark_rescue_calls = 1
+        except Exception as exc:
+            logger.warning(
+                "landmark rescue failed camera_id=%s landmark=%s reason=%s",
+                precise_batch.camera_id,
+                desired,
+                exc,
+                exc_info=True,
+            )
+            return precise_batch, 0
+
+        try:
+            logger.info(
+                "landmark rescue detail camera=%s landmark=%s detections=%s",
+                rescue_batch.camera_id,
+                desired,
+                _detection_detail(rescue_batch),
+            )
+            if rescue_batch.camera_id != precise_batch.camera_id:
+                raise ResultBuildError(
+                    "landmark rescue batch camera_id does not match precise batch: "
+                    f"{rescue_batch.camera_id!r} != {precise_batch.camera_id!r}",
+                    which="camera_id",
+                )
+
+            combined, added = self._append_landmark_only_from_batch(
+                precise_batch, rescue_batch, desired
+            )
+        except ResultBuildError as exc:
+            logger.warning(
+                "landmark rescue failed camera_id=%s landmark=%s reason=%s",
+                precise_batch.camera_id,
+                desired,
+                exc,
+            )
+            return precise_batch, 0
+
+        if added:
+            trace.used_landmark_rescue = True
+            logger.info(
+                "landmark fallback source=rescue camera_id=%s landmark=%s "
+                "detections_added=%d",
+                precise_batch.camera_id,
+                desired,
+                added,
+            )
+        else:
+            logger.info(
+                "landmark rescue miss camera_id=%s landmark=%s",
+                precise_batch.camera_id,
+                desired,
+            )
+        return combined, added
+
+    @staticmethod
+    def _target_missing_from_batches(
+        batches: Sequence[DetectionBatch],
+        target: str,
+    ) -> bool:
+        desired = normalize_label(target)
+        if not desired:
+            return False
+        for batch in batches:
+            for det in batch.detections:
+                if normalize_label(det.label) == desired:
+                    return False
+        return True
+
+    @classmethod
+    def _target_only_batch(
+        cls,
+        batch: DetectionBatch,
+        desired: str,
+    ) -> DetectionBatch:
+        """Keep only detections matching the requested canonical target."""
+        dets = [
+            det
+            for det in batch.detections
+            if normalize_label(det.label) == desired
+        ]
+        return DetectionBatch(
+            camera_id=batch.camera_id,
+            image_width=batch.image_width,
+            image_height=batch.image_height,
+            detections=tuple(dets),
+        )
+
+    @classmethod
+    def _merge_target_rescue_into_batches(
+        cls,
+        original: Sequence[DetectionBatch],
+        rescue: Sequence[DetectionBatch],
+        desired: str,
+    ) -> List[DetectionBatch]:
+        """Append target-only rescue detections onto matching camera batches."""
+        filtered = [cls._target_only_batch(batch, desired) for batch in rescue]
+        return cls._merge_batches_by_camera(original, filtered)
+
+    @classmethod
+    def _append_target_only_from_batch(
+        cls,
+        precise_batch: DetectionBatch,
+        source_batch: DetectionBatch,
+        desired: str,
+    ) -> tuple[DetectionBatch, int]:
+        """Merge only detections whose canonical label matches ``desired``."""
+        if source_batch.camera_id != precise_batch.camera_id:
+            raise ResultBuildError(
+                "target merge camera_id mismatch: "
+                f"source={source_batch.camera_id!r} precise={precise_batch.camera_id!r}",
+                which="camera_id",
+            )
+        if (
+            precise_batch.image_width is not None
+            and source_batch.image_width is not None
+            and precise_batch.image_width != source_batch.image_width
+        ) or (
+            precise_batch.image_height is not None
+            and source_batch.image_height is not None
+            and precise_batch.image_height != source_batch.image_height
+        ):
+            raise ResultBuildError(
+                "target merge image size mismatch: "
+                f"precise=({precise_batch.image_width}x{precise_batch.image_height}) "
+                f"source=({source_batch.image_width}x{source_batch.image_height})",
+                which="frame",
+            )
+
+        target_dets: List[Detection] = []
+        for det in source_batch.detections:
+            if normalize_label(det.label) != desired:
+                continue
+            if det.camera_id != precise_batch.camera_id:
+                raise ResultBuildError(
+                    "target detection camera_id mismatch: "
+                    f"detection={det.camera_id!r} precise={precise_batch.camera_id!r}",
+                    which="camera_id",
+                )
+            target_dets.append(det)
+
+        if not target_dets:
+            return precise_batch, 0
+
+        target_only = DetectionBatch(
+            camera_id=precise_batch.camera_id,
+            image_width=source_batch.image_width,
+            image_height=source_batch.image_height,
+            detections=tuple(target_dets),
+        )
+        combined = cls._combine_same_camera_batches(precise_batch, target_only)
+        return combined, len(target_dets)
+
+    def _try_targeted_target_rescue(
+        self,
+        precise_batch: DetectionBatch,
+        precise_frame: RGBFrame,
+        parsed: ParsedCommand,
+        trace: Stage1RunTrace,
+        timings: Stage1Timings,
+    ) -> tuple[DetectionBatch, int]:
+        """One-shot targeted rescue when precise select_target missed the target."""
+        desired = normalize_label(parsed.target)
+        if not desired:
+            return precise_batch, 0
+        if trace.target_rescue_calls > 0:
+            return precise_batch, 0
+        if any(
+            normalize_label(det.label) == desired for det in precise_batch.detections
+        ):
+            return precise_batch, 0
+
+        logger.info(
+            "target rescue start camera_id=%s target=%s",
+            precise_batch.camera_id,
+            desired,
+        )
+        try:
+            t_rescue = time.perf_counter()
+            rescue_batch = self._run_target_rescue(precise_frame, parsed.target)
+            timings.precise_ms += (time.perf_counter() - t_rescue) * 1000.0
+            trace.target_rescue_calls = 1
+            self._sync_mug_trace_aliases(trace, parsed)
+        except Exception as exc:
+            logger.warning(
+                "target rescue failed camera_id=%s target=%s reason=%s",
+                precise_batch.camera_id,
+                desired,
+                exc,
+                exc_info=True,
+            )
+            return precise_batch, 0
+
+        try:
+            logger.info(
+                "target rescue detail camera=%s target=%s detections=%s",
+                rescue_batch.camera_id,
+                desired,
+                _detection_detail(rescue_batch),
+            )
+            if rescue_batch.camera_id != precise_batch.camera_id:
+                raise ResultBuildError(
+                    "target rescue batch camera_id does not match precise batch: "
+                    f"{rescue_batch.camera_id!r} != {precise_batch.camera_id!r}",
+                    which="camera_id",
+                )
+
+            combined, added = self._append_target_only_from_batch(
+                precise_batch, rescue_batch, desired
+            )
+        except ResultBuildError as exc:
+            logger.warning(
+                "target rescue failed camera_id=%s target=%s reason=%s",
+                precise_batch.camera_id,
+                desired,
+                exc,
+            )
+            return precise_batch, 0
+
+        if added:
+            trace.used_target_rescue = True
+            self._sync_mug_trace_aliases(trace, parsed)
+            logger.info(
+                "target fallback source=rescue camera_id=%s target=%s detections_added=%d",
+                precise_batch.camera_id,
+                desired,
+                added,
+            )
+        else:
+            logger.info(
+                "target rescue miss camera_id=%s target=%s",
+                precise_batch.camera_id,
+                desired,
+            )
+        return combined, added
+
+    @classmethod
+    def _merge_batches_by_camera(
+        cls,
+        original: Sequence[DetectionBatch],
+        rescue: Sequence[DetectionBatch],
+    ) -> List[DetectionBatch]:
+        """Append rescue detections onto matching original camera batches."""
+        by_id = {batch.camera_id: batch for batch in original}
+        for rescue_batch in rescue:
+            existing = by_id.get(rescue_batch.camera_id)
+            if existing is None:
+                by_id[rescue_batch.camera_id] = rescue_batch
+            else:
+                by_id[rescue_batch.camera_id] = cls._combine_same_camera_batches(
+                    existing, rescue_batch
+                )
+        ordered: List[DetectionBatch] = []
+        seen: set[str] = set()
+        for batch in original:
+            ordered.append(by_id[batch.camera_id])
+            seen.add(batch.camera_id)
+        for rescue_batch in rescue:
+            if rescue_batch.camera_id not in seen:
+                ordered.append(by_id[rescue_batch.camera_id])
+                seen.add(rescue_batch.camera_id)
+        return ordered
+
+    def run(
+        self,
+        command: str,
+        client: Any,
+        *,
+        round: Optional[int] = None,
+        total_rounds: Optional[int] = None,
+    ) -> GroundingResult:
+        """Run one Stage 1 mission command through the full pipeline."""
+        t0 = time.perf_counter()
+        timings = Stage1Timings()
+        trace = Stage1RunTrace(
+            command=command,
+            round=round,
+            total_rounds=total_rounds,
+            timings=timings,
+        )
+        self.last_trace = trace
+
+        try:
+            result = self._run_inner(command, client, trace, timings)
+            timings.total_ms = (time.perf_counter() - t0) * 1000.0
+            trace.result = result
+            self._log_success(trace)
+            return result
+        except ResultBuildError as exc:
+            timings.total_ms = (time.perf_counter() - t0) * 1000.0
+            trace.failure = f"{exc.which}: {exc}"
+            self._log_failure(trace)
+            raise
+        except Exception as exc:
+            timings.total_ms = (time.perf_counter() - t0) * 1000.0
+            trace.failure = f"unexpected: {type(exc).__name__}: {exc}"
+            self._log_failure(trace)
+            raise
+
+    def run_mission(self, mission: Mission, client: Any) -> GroundingResult:
+        return self.run(
+            mission.voice_command,
+            client,
+            round=getattr(mission, "round", None),
+            total_rounds=getattr(mission, "total_rounds", None),
+        )
+
+    def _run_inner(
+        self,
+        command: str,
+        client: Any,
+        trace: Stage1RunTrace,
+        timings: Stage1Timings,
+    ) -> GroundingResult:
+        if self._pose_provider is None:
+            raise ResultBuildError(
+                "pose_provider is not configured",
+                which="runtime",
+            )
+
+        t = time.perf_counter()
+        parsed = CommandParser.parse(command)
+        timings.parser_ms = (time.perf_counter() - t) * 1000.0
+        trace.parsed_target = parsed.target
+        trace.parsed_landmark = parsed.landmark
+        trace.parsed_relation = parsed.relation
+        logger.info(
+            "parser target=%s landmark=%s relation=%s situation=%s",
+            parsed.target,
+            parsed.landmark,
+            parsed.relation,
+            parsed.situation,
+        )
+
+        if parsed.target == "unknown":
+            raise ResultBuildError(
+                "parser could not identify a Stage 1 target",
+                which="parser",
+            )
+
+        t = time.perf_counter()
+        frames = list(self._frame_provider(client))
+        lightweight_batches = list(self._run_lightweight(frames))
+        timings.lightweight_ms = (time.perf_counter() - t) * 1000.0
+        trace.lightweight_camera_count = len(lightweight_batches)
+        logger.info(
+            "lightweight cameras=%d detections=%s",
+            len(lightweight_batches),
+            [len(batch.detections) for batch in lightweight_batches],
+        )
+        for batch in lightweight_batches:
+            logger.info(
+                "lightweight detail camera=%s detections=%s",
+                batch.camera_id,
+                _detection_detail(batch),
+            )
+
+        t = time.perf_counter()
+        camera_selection = TargetSelector.select_camera(parsed, lightweight_batches)
+        timings.select_camera_ms = (time.perf_counter() - t) * 1000.0
+
+        target_missing = self._target_missing_from_batches(
+            lightweight_batches, parsed.target
+        )
+
+        # When requested target is absent from Lightweight evidence, reacquire frames,
+        # refresh Lightweight once, then optionally run one targeted rescue pass before
+        # accepting landmark-only camera fallback.
+        if target_missing and trace.mug_fresh_frame_calls == 0:
+            t_fresh = time.perf_counter()
+            refreshed_frames = list(self._frame_provider(client))
+            timings.mug_fresh_frame_ms = (time.perf_counter() - t_fresh) * 1000.0
+            trace.mug_fresh_frame_calls = 1
+            logger.info(
+                "fresh frame reacquisition cameras=%d latency_ms=%.1f",
+                len(refreshed_frames),
+                timings.mug_fresh_frame_ms,
+            )
+
+            t_refresh = time.perf_counter()
+            refreshed_batches = list(self._run_lightweight(refreshed_frames))
+            timings.refreshed_lightweight_ms = (
+                time.perf_counter() - t_refresh
+            ) * 1000.0
+            trace.mug_refreshed_lightweight_calls = 1
+            logger.info(
+                "refreshed lightweight cameras=%d detections=%s latency_ms=%.1f",
+                len(refreshed_batches),
+                [len(batch.detections) for batch in refreshed_batches],
+                timings.refreshed_lightweight_ms,
+            )
+            for batch in refreshed_batches:
+                logger.info(
+                    "refreshed lightweight detail camera=%s detections=%s",
+                    batch.camera_id,
+                    _detection_detail(batch),
+                )
+
+            lightweight_batches = list(refreshed_batches)
+            t = time.perf_counter()
+            camera_selection = TargetSelector.select_camera(parsed, lightweight_batches)
+            timings.select_camera_ms += (time.perf_counter() - t) * 1000.0
+            if (
+                camera_selection is not None
+                and not self._target_missing_from_batches(
+                    lightweight_batches, parsed.target
+                )
+            ):
+                trace.used_refreshed_lightweight = True
+                logger.info(
+                    "refreshed lightweight selected camera=%s",
+                    camera_selection.camera_id,
+                )
+
+            if (
+                self._target_missing_from_batches(lightweight_batches, parsed.target)
+                and trace.target_camera_rescue_calls == 0
+            ):
+                desired = normalize_label(parsed.target)
+                candidate_ids = self._landmark_candidate_camera_ids(
+                    parsed, lightweight_batches
+                )
+                if candidate_ids:
+                    rescue_frames = self._frames_for_camera_ids(
+                        refreshed_frames, candidate_ids
+                    )
+                    logger.info(
+                        "target rescue landmark candidates=%s",
+                        candidate_ids,
+                    )
+                else:
+                    rescue_frames = list(refreshed_frames)
+                    logger.info(
+                        "target rescue landmark candidates=[] "
+                        "falling back to all refreshed cameras=%d",
+                        len(rescue_frames),
+                    )
+                logger.info(
+                    "target rescue start target=%s cameras=%d",
+                    desired,
+                    len(rescue_frames),
+                )
+                try:
+                    t_rescue = time.perf_counter()
+                    rescue_batches = list(
+                        self._run_target_camera_rescue(rescue_frames, parsed.target)
+                    )
+                    timings.target_camera_rescue_ms = (
+                        time.perf_counter() - t_rescue
+                    ) * 1000.0
+                    trace.target_camera_rescue_calls = 1
+                    self._sync_mug_trace_aliases(trace, parsed)
+                    for batch in rescue_batches:
+                        target_only = self._target_only_batch(batch, desired)
+                        logger.info(
+                            "target rescue detail camera=%s detections=%s",
+                            batch.camera_id,
+                            _detection_detail(target_only),
+                        )
+                        if target_only.detections:
+                            logger.info(
+                                "target rescue hit camera=%s target=%s",
+                                batch.camera_id,
+                                desired,
+                            )
+                        else:
+                            logger.info(
+                                "target rescue miss camera=%s target=%s",
+                                batch.camera_id,
+                                desired,
+                            )
+                    lightweight_batches = self._merge_target_rescue_into_batches(
+                        lightweight_batches, rescue_batches, desired
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "target camera rescue failed target=%s reason=%s",
+                        desired,
+                        exc,
+                        exc_info=True,
+                    )
+
+                if not self._target_missing_from_batches(
+                    lightweight_batches, parsed.target
+                ):
+                    t = time.perf_counter()
+                    camera_selection = TargetSelector.select_camera(
+                        parsed, lightweight_batches
+                    )
+                    timings.select_camera_ms += (time.perf_counter() - t) * 1000.0
+                    if camera_selection is not None:
+                        trace.used_target_camera_rescue = True
+                        self._sync_mug_trace_aliases(trace, parsed)
+                        logger.info(
+                            "target fallback source=rescue selected camera=%s "
+                            "candidates=%d latency_ms=%.1f",
+                            camera_selection.camera_id,
+                            len(rescue_frames),
+                            timings.target_camera_rescue_ms,
+                        )
+                elif trace.target_camera_rescue_calls > 0:
+                    logger.info(
+                        "target camera rescue produced no target detections "
+                        "candidates=%d latency_ms=%.1f",
+                        len(rescue_frames),
+                        timings.target_camera_rescue_ms,
+                    )
+
+        if camera_selection is None:
+            raise ResultBuildError(
+                "select_camera returned no CameraSelection",
+                which="camera_selection",
+            )
+        trace.selected_camera_id = camera_selection.camera_id
+        logger.info(
+            "select_camera camera_id=%s score=%s reason=%s "
+            "mug_fresh_frame_calls=%d mug_refreshed_lightweight_calls=%d "
+            "target_camera_rescue_calls=%d used_target_camera_rescue=%s "
+            "mug_camera_rescue_calls=%d used_mug_camera_rescue=%s",
+            camera_selection.camera_id,
+            camera_selection.score,
+            camera_selection.reason,
+            trace.mug_fresh_frame_calls,
+            trace.mug_refreshed_lightweight_calls,
+            trace.target_camera_rescue_calls,
+            trace.used_target_camera_rescue,
+            trace.mug_camera_rescue_calls,
+            trace.used_mug_camera_rescue,
+        )
+
+        # Precise Vision must re-run on the selected camera — do not reuse lightweight batch.
+        t = time.perf_counter()
+        precise_frame = self._precise_frame_provider(client, camera_selection.camera_id)
+        precise_batch = self._run_precise(precise_frame)
+        timings.precise_ms = (time.perf_counter() - t) * 1000.0
+        if precise_batch.camera_id != camera_selection.camera_id:
+            raise ResultBuildError(
+                "precise batch camera_id does not match CameraSelection: "
+                f"{precise_batch.camera_id!r} != {camera_selection.camera_id!r}",
+                which="camera_id",
+            )
+        trace.precise_detection_count = len(precise_batch.detections)
+        logger.info(
+            "precise camera_id=%s detections=%d",
+            precise_batch.camera_id,
+            len(precise_batch.detections),
+        )
+
+        t = time.perf_counter()
+        selected = TargetSelector.select_target(parsed, precise_batch)
+        timings.select_target_ms = (time.perf_counter() - t) * 1000.0
+
+        target_rescue_added = 0
+        if selected is None:
+            precise_batch, target_rescue_added = self._try_targeted_target_rescue(
+                precise_batch,
+                precise_frame,
+                parsed,
+                trace,
+                timings,
+            )
+            if target_rescue_added:
+                trace.precise_detection_count = len(precise_batch.detections)
+
+        logger.info(
+            "precise detail camera=%s detections=%s",
+            precise_batch.camera_id,
+            _detection_detail(precise_batch),
+        )
+
+        # Preserve CameraSelection LW landmark when Precise(+rescue) lost it.
+        # Uses camera_selection.detection_batch (exact select_camera evidence).
+        precise_batch, landmark_added = self._append_selected_lightweight_landmark(
+            precise_batch,
+            camera_selection,
+            parsed,
+        )
+        if landmark_added:
+            trace.precise_detection_count = len(precise_batch.detections)
+
+        precise_batch, landmark_rescue_added = self._try_targeted_landmark_rescue(
+            precise_batch,
+            precise_frame,
+            parsed,
+            trace,
+            timings,
+        )
+        if landmark_rescue_added:
+            trace.precise_detection_count = len(precise_batch.detections)
+
+        # Final select_target after optional rescue merge and/or landmark fallback.
+        if (
+            selected is None
+            or target_rescue_added
+            or landmark_added
+            or landmark_rescue_added
+        ):
+            t = time.perf_counter()
+            selected = TargetSelector.select_target(parsed, precise_batch)
+            timings.select_target_ms += (time.perf_counter() - t) * 1000.0
+
+        if selected is None:
+            raise ResultBuildError(
+                "select_target returned no SelectedTarget",
+                which="target_selection",
+            )
+        trace.selected_target_label = selected.detection.label
+        trace.selected_landmark_label = (
+            selected.landmark_detection.label
+            if selected.landmark_detection is not None
+            else None
+        )
+        trace.representative_pixel = selected.representative_pixel
+        logger.info(
+            "select_target label=%s landmark_label=%s pixel=%s score=%s "
+            "target_rescue_calls=%d used_target_rescue=%s "
+            "mug_rescue_calls=%d used_mug_rescue=%s "
+            "landmark_rescue_calls=%d used_landmark_rescue=%s",
+            selected.detection.label,
+            trace.selected_landmark_label,
+            selected.representative_pixel,
+            selected.selection_score,
+            trace.target_rescue_calls,
+            trace.used_target_rescue,
+            trace.mug_rescue_calls,
+            trace.used_mug_rescue,
+            trace.landmark_rescue_calls,
+            trace.used_landmark_rescue,
+        )
+
+        t = time.perf_counter()
+        intrinsics = self._intrinsics_provider(client, camera_selection.camera_id)
+        coords = transform_selected_target(
+            selected,
+            precise_batch,
+            intrinsics,
+            self._pose_provider,
+        )
+        timings.ct_ms = (time.perf_counter() - t) * 1000.0
+        target_coord = coords.target_coord_for_submission()
+        anchor_coord = coords.anchor_coord_for_submission()
+        trace.target_source = coords.target_submission.source.value
+        trace.anchor_source = coords.anchor_submission.source.value
+        trace.target_is_fallback = coords.target_submission.is_fallback
+        trace.anchor_is_fallback = coords.anchor_submission.is_fallback
+        trace.target_coord = target_coord
+        trace.anchor_coord = anchor_coord
+        logger.info(
+            "ct target_source=%s target_fallback=%s target_coord=%s "
+            "anchor_source=%s anchor_fallback=%s anchor_coord=%s",
+            trace.target_source,
+            trace.target_is_fallback,
+            target_coord,
+            trace.anchor_source,
+            trace.anchor_is_fallback,
+            anchor_coord,
+        )
+
+        t = time.perf_counter()
+        result = build_grounding_result(
+            parsed,
+            selected,
+            coords,
+            precise_batch=precise_batch,
+            camera_selection_id=camera_selection.camera_id,
+        )
+        timings.builder_ms = (time.perf_counter() - t) * 1000.0
+        return result
+
+    def _log_success(self, trace: Stage1RunTrace) -> None:
+        result = trace.result
+        logger.info(
+            "stage1 ok round=%s/%s camera_id=%s target_type=%s "
+            "landmark=%s relation=%s target_coord=%s anchor_coord=%s "
+            "latency_ms={parser:%.1f, light:%.1f, cam:%.1f, precise:%.1f, "
+            "sel:%.1f, ct:%.1f, builder:%.1f, total:%.1f}",
+            trace.round,
+            trace.total_rounds,
+            None if result is None else result.camera_id,
+            None if result is None else result.target_type,
+            None if result is None else result.landmark,
+            None if result is None else result.relation,
+            None if result is None else result.target_coord,
+            None if result is None else result.anchor_coord,
+            trace.timings.parser_ms,
+            trace.timings.lightweight_ms,
+            trace.timings.select_camera_ms,
+            trace.timings.precise_ms,
+            trace.timings.select_target_ms,
+            trace.timings.ct_ms,
+            trace.timings.builder_ms,
+            trace.timings.total_ms,
+        )
+
+    def _log_failure(self, trace: Stage1RunTrace) -> None:
+        logger.error(
+            "stage1 failed round=%s/%s command=%r failure=%s "
+            "parsed=(%s,%s,%s) selected_camera=%s latency_total_ms=%.1f",
+            trace.round,
+            trace.total_rounds,
+            trace.command,
+            trace.failure,
+            trace.parsed_target,
+            trace.parsed_landmark,
+            trace.parsed_relation,
+            trace.selected_camera_id,
+            trace.timings.total_ms,
+        )
