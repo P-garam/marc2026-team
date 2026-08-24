@@ -52,7 +52,14 @@ class TargetSelector:
             dist = math.hypot(t_cx - l_cx, t_cy - l_cy)
             # Threshold: max dimension of the landmark * 2.0 as heuristic
             threshold = max(l_width, l_height) * 2.0
-            return dist <= threshold
+            is_close = dist <= threshold
+
+            if is_close and relation == "beside":
+                bottom_diff = abs(ty_max - ly_max)
+                if bottom_diff > l_height * 0.4:
+                    return False
+
+            return is_close
 
         return None
 
