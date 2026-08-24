@@ -263,14 +263,33 @@ confidence threshold: 0.10
 - Runtime은 `target_roi_rescue_preset(canonical_target)`으로 Vision 소유 설정을
   조회하고 `inference_preset`과 `padding_ratio`를 그대로 `detect_region()`에 전달한다.
 - production ROI rescue registry에는 lf04에서 검증한 `sunblock`만 등록한다.
-  visual prompt는 `white sunscreen bottle`, `imgsz=1600`, confidence와 ROI padding은
-  각각 `0.10`이며 결과 label은 `sunblock`으로 변환된다.
+  visual prompt는 `white sunscreen bottle + green drink bottle`, `imgsz=1600`,
+  confidence와 ROI padding은 각각 `0.10`이다. `white sunscreen bottle`만
+  `sunblock`으로 변환하고 방해 클래스는 target으로 변환하지 않는다.
 - lf02는 동일 구조가 동작했지만 추가 positive frame 검증 전에는 기본 Runtime에
   고정 적용하거나 production registry에 등록하지 않는다.
 - Vision은 camera 선택, relation 판단, proposal call budget, target-only merge와
   camera re-selection을 수행하지 않는다.
 - 기본 Lightweight `416 / 0.10`, Precise preset, 공통 스키마는 변경하지 않는다.
 - 원본 Practice frame, 모델 가중치와 전체 실험 로그는 Git에 포함하지 않는다.
+
+### lf04 persistent FP 후속 검증
+
+2026-08-24 동일 코드와 환경에서 확보한 성공/실패 exact ROI 2장과 별도 lf04
+6-camera capture를 사용해 테이블 위 녹색 병 모양 방해 객체를 재검증했다.
+
+- 기존 단일 prompt 성공 frame: 정답 `0.187597`, 방해 객체 `0.178492`
+- 기존 단일 prompt 실패 frame: 정답 `0.120480`, 방해 객체 `0.307879`
+- 방해 클래스 추가 후 두 frame 모두 정답은 `sunblock` 1개로 유지
+- 방해 객체는 각각 `green drink bottle` `0.425365`, `0.500667`로 분리
+- 별도 lf04 `rig_1_a` ROI: 정답 `sunblock` `0.274065`; 테이블 위 후보
+  3개는 모두 `green drink bottle`로 분리
+- 다른 5개 camera에서는 canonical picnic-table 후보가 없어 target ROI 호출 없음
+- 보수적인 6-camera full-frame 검사에서 새 `sunblock` FP는 증가하지 않았지만,
+  `rig_3_c`의 기존 별도 FP `0.191385`는 남아 있음
+
+따라서 이 설정은 landmark ROI 전용 preset에만 적용한다. generic full-frame
+sunblock rescue로 확대하거나 `green drink bottle`을 `sunblock`으로 alias하지 않는다.
 
 ## 6. Prompt embedding cache와 latency 계측
 

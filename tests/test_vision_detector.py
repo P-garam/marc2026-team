@@ -435,12 +435,23 @@ class YOLOEVisionDetectorTests(unittest.TestCase):
 
         preset = config.inference_preset
         self.assertEqual(preset.name, "sunblock-roi-rescue")
-        self.assertEqual(preset.prompts, ("white sunscreen bottle",))
+        self.assertEqual(
+            preset.prompts,
+            ("white sunscreen bottle", "green drink bottle"),
+        )
         self.assertEqual(preset.image_size, 1600)
         self.assertEqual(preset.confidence, 0.10)
         self.assertEqual(
             preset.label_aliases,
             (("white sunscreen bottle", "sunblock"),),
+        )
+        self.assertEqual(
+            preset.canonical_label("white sunscreen bottle"),
+            "sunblock",
+        )
+        self.assertEqual(
+            preset.canonical_label("green drink bottle"),
+            "green drink bottle",
         )
         self.assertEqual(config.padding_ratio, 0.10)
 
