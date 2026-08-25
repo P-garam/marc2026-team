@@ -78,7 +78,7 @@ class TestDetectionBatch(unittest.TestCase):
     def test_field_set(self):
         self.assertEqual(
             _field_names(DetectionBatch),
-            {"camera_id", "image_width", "image_height", "detections"},
+            {"camera_id", "image_width", "image_height", "detections", "scene_attributes"},
         )
 
     def test_defaults(self):
@@ -86,6 +86,7 @@ class TestDetectionBatch(unittest.TestCase):
         self.assertIsNone(batch.image_width)
         self.assertIsNone(batch.image_height)
         self.assertEqual(list(batch.detections), [])
+        self.assertEqual(batch.scene_attributes, {})
 
     def test_carries_camera_metadata(self):
         det = Detection(

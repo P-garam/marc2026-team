@@ -27,6 +27,48 @@ class TargetSelector:
     """Advanced scoring and selection algorithm for Stage 1 grounding."""
 
     @classmethod
+    def _region_hint(cls, parsed_command: ParsedCommand) -> Optional[str]:
+        """Return Parser area/region hint from ``attributes['area']``, if any."""
+        attributes = parsed_command.attributes or {}
+        hint = attributes.get("area")
+        if hint is None:
+            return None
+        text = str(hint).strip()
+        return text or None
+
+    @classmethod
+    def _get_scene_score(
+        cls,
+        parsed_command: ParsedCommand,
+        detection_batch: DetectionBatch,
+    ) -> float:
+        """Max matching score from ``DetectionBatch.scene_attributes`` only.
+
+        Does not consult object ``detections`` labels. Returns 0.0 when the
+        command has no region hint or when no normalized scene key matches.
+        """
+        region_hint = cls._region_hint(parsed_command)
+        if not region_hint:
+            return 0.0
+        scene_attributes = detection_batch.scene_attributes or {}
+        if not scene_attributes:
+            return 0.0
+        desired = normalize_label(region_hint)
+        if not desired:
+            return 0.0
+        best = 0.0
+        for key, value in scene_attributes.items():
+            if normalize_label(key) != desired:
+                continue
+            try:
+                score = float(value)
+            except (TypeError, ValueError):
+                continue
+            if score > best:
+                best = score
+        return best
+
+    @classmethod
     def check_relation(cls, target_bbox: Tuple[float, float, float, float], landmark_bbox: Tuple[float, float, float, float], relation: str) -> Optional[bool]:
         """Check if target and landmark satisfy the given relation based on 2D bounding boxes. Returns None if relation is unsupported."""
         tx_min, ty_min, tx_max, ty_max = target_bbox
@@ -142,8 +184,7 @@ class TargetSelector:
                 score += 20.0
                 reasons.append(f"Implicit scene anchor '{target_cand.near_landmark}'(+20)")
 
-            # 3-2. Scene Context (Region Hint)
-            # If the vision model detected the region_hint anywhere in the scene, boost this target slightly.
+            # 3-2. Scene Context (region hint vs scene_attributes)
             if has_region_hint:
                 score += 10.0
                 region_name = attributes.get("area", "region")
@@ -190,14 +231,9 @@ class TargetSelector:
         highest_score = -1000.0
         best_reason = ""
 
-        region_hint = parsed_command.attributes.get("area") if parsed_command.attributes else None
-        has_region_hint = False
-        if region_hint:
-            norm_region = normalize_label(region_hint)
-            for det in detection_batch.detections:
-                if normalize_label(det.label) == norm_region:
-                    has_region_hint = True
-                    break
+        region_hint = cls._region_hint(parsed_command)
+        scene_score = cls._get_scene_score(parsed_command, detection_batch)
+        has_region_hint = scene_score > 0.0
 
         for t_cand in target_cands:
             for l_cand in landmark_cands:
@@ -209,6 +245,15 @@ class TargetSelector:
                     best_reason = ", ".join(reasons)
 
         if best_target is None:
+            logger.debug(
+                "select_target miss camera_id=%s target=%s region_hint=%s "
+                "scene_score=%.4f has_scene_hint=%s",
+                detection_batch.camera_id,
+                target_type,
+                region_hint,
+                scene_score,
+                has_region_hint,
+            )
             return None
 
         final_landmark = parsed_command.landmark
@@ -228,6 +273,18 @@ class TargetSelector:
                         break
 
         rep_pixel = cls.get_representative_pixel(best_target)
+
+        logger.debug(
+            "select_target camera_id=%s target=%s region_hint=%s "
+            "scene_score=%.4f has_scene_hint=%s score=%.2f reason=%s",
+            detection_batch.camera_id,
+            best_target.label,
+            region_hint,
+            scene_score,
+            has_region_hint,
+            highest_score,
+            best_reason,
+        )
 
         return SelectedTarget(
             detection=best_target,
@@ -301,7 +358,7 @@ class TargetSelector:
         narrowed_batches = cls.narrow_cameras(parsed_command, batches)
 
         for batch in narrowed_batches:
-            if not batch.detections:
+            if not batch.detections and not (batch.scene_attributes or {}):
                 continue
 
             desired_landmark = normalize_label(parsed_command.landmark) if parsed_command.landmark else None
@@ -319,16 +376,9 @@ class TargetSelector:
             if not landmark_cands:
                 landmark_cands = [None]
 
-            region_hint = parsed_command.attributes.get("area") if parsed_command.attributes else None
-            has_region_hint = False
-            region_det = None
-            if region_hint:
-                norm_region = normalize_label(region_hint)
-                for det in batch.detections:
-                    if normalize_label(det.label) == norm_region:
-                        has_region_hint = True
-                        if region_det is None or det.confidence > region_det.confidence:
-                            region_det = det
+            region_hint = cls._region_hint(parsed_command)
+            scene_score = cls._get_scene_score(parsed_command, batch)
+            has_region_hint = scene_score > 0.0
 
             batch_highest_score = -2000.0
             batch_best_reason = ""
@@ -341,12 +391,15 @@ class TargetSelector:
                     if score > batch_highest_score:
                         batch_highest_score = score
                         batch_best_reason = f"Target missing, fallback to landmark '{l_cand.label}' conf({round(l_cand.confidence, 2)})"
-            elif not target_cands and not desired_landmark and has_region_hint and region_det:
-                # 타겟도 명시적 랜드마크도 없지만 region_hint가 탐지된 경우 Fallback 스코어 부여
-                score = (region_det.confidence * 100.0) - 1000.0
+            elif not target_cands and not desired_landmark and has_region_hint:
+                # Target and explicit landmark missing; Vision scene_attributes match region hint.
+                score = (scene_score * 100.0) - 1000.0
                 if score > batch_highest_score:
                     batch_highest_score = score
-                    batch_best_reason = f"Target missing, fallback to region_hint '{region_det.label}' conf({round(region_det.confidence, 2)})"
+                    batch_best_reason = (
+                        f"Target missing, fallback to scene_attributes "
+                        f"'{region_hint}' score({round(scene_score, 2)})"
+                    )
             else:
                 for t_cand in target_cands:
                     for l_cand in landmark_cands:
@@ -354,6 +407,19 @@ class TargetSelector:
                         if score > batch_highest_score:
                             batch_highest_score = score
                             batch_best_reason = ", ".join(reasons)
+
+            detection_labels = [normalize_label(det.label) for det in batch.detections]
+            logger.debug(
+                "select_camera candidate camera_id=%s labels=%s region_hint=%s "
+                "scene_score=%.4f has_scene_hint=%s score=%.2f reason=%s",
+                batch.camera_id,
+                detection_labels,
+                region_hint,
+                scene_score,
+                has_region_hint,
+                batch_highest_score,
+                batch_best_reason,
+            )
 
             if batch_highest_score > best_score:
                 best_score = batch_highest_score

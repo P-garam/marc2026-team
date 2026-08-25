@@ -1,7 +1,7 @@
 """Unit tests for agent.target_selector.TargetSelector (compatible with unittest & pytest)."""
 
 import unittest
-from agent.schemas import Detection, DetectionBatch, ParsedCommand, SelectedTarget
+from agent.schemas import Detection, DetectionBatch, ParsedCommand, SelectedTarget, normalize_label
 from agent.target_selector.selector import TargetSelector, CameraSelection
 
 
@@ -438,6 +438,189 @@ class TestTargetSelector(unittest.TestCase):
         )
         selected_cam = TargetSelector.select_camera(parsed, [batch_a, batch_b])
         self.assertIsNone(selected_cam)
+
+
+class SceneAttributesConsumerTests(unittest.TestCase):
+    """Independent coverage for DetectionBatch.scene_attributes consumption."""
+
+    def test_scene_fallback_when_target_and_landmark_missing(self):
+        parsed = ParsedCommand(
+            raw_command="object in a parking lot",
+            target="umbrella",
+            landmark=None,
+            attributes={"area": "parking_lot"},
+        )
+        batch = DetectionBatch(
+            camera_id="cam_scene",
+            detections=[],
+            scene_attributes={"parking_lot": 0.82},
+        )
+        selected = TargetSelector.select_camera(parsed, [batch])
+        self.assertIsNotNone(selected)
+        self.assertEqual(selected.camera_id, "cam_scene")
+        self.assertIn("fallback to scene_attributes", selected.reason)
+        self.assertLess(selected.score, 0.0)
+
+    def test_no_scene_fallback_when_scene_attributes_empty(self):
+        parsed = ParsedCommand(
+            raw_command="object in a parking lot",
+            target="umbrella",
+            landmark=None,
+            attributes={"area": "parking_lot"},
+        )
+        batch = DetectionBatch(
+            camera_id="cam_empty",
+            detections=[
+                Detection(
+                    label="person",
+                    confidence=0.9,
+                    bbox=(10.0, 10.0, 20.0, 20.0),
+                    camera_id="cam_empty",
+                )
+            ],
+            scene_attributes={},
+        )
+        selected = TargetSelector.select_camera(parsed, [batch])
+        self.assertIsNone(selected)
+
+    def test_no_scene_fallback_for_unrelated_scene_only(self):
+        parsed = ParsedCommand(
+            raw_command="object in a parking lot",
+            target="umbrella",
+            landmark=None,
+            attributes={"area": "parking_lot"},
+        )
+        batch = DetectionBatch(
+            camera_id="cam_road",
+            detections=[],
+            scene_attributes={"road": 0.91},
+        )
+        selected = TargetSelector.select_camera(parsed, [batch])
+        self.assertIsNone(selected)
+
+    def test_target_ranking_gets_scene_context_bonus(self):
+        parsed = ParsedCommand(
+            raw_command="umbrella in parking lot",
+            target="umbrella",
+            landmark=None,
+            attributes={"area": "parking_lot"},
+        )
+        with_scene = DetectionBatch(
+            camera_id="cam_match",
+            detections=[
+                Detection(
+                    label="umbrella",
+                    confidence=0.70,
+                    bbox=(40.0, 40.0, 60.0, 80.0),
+                    camera_id="cam_match",
+                )
+            ],
+            scene_attributes={"parking_lot": 0.80},
+        )
+        without_scene = DetectionBatch(
+            camera_id="cam_plain",
+            detections=[
+                Detection(
+                    label="umbrella",
+                    confidence=0.70,
+                    bbox=(40.0, 40.0, 60.0, 80.0),
+                    camera_id="cam_plain",
+                )
+            ],
+            scene_attributes={},
+        )
+        selected = TargetSelector.select_camera(parsed, [without_scene, with_scene])
+        self.assertIsNotNone(selected)
+        self.assertEqual(selected.camera_id, "cam_match")
+        self.assertIn("Scene context match", selected.reason)
+
+        target = TargetSelector.select_target(parsed, with_scene)
+        self.assertIsNotNone(target)
+        self.assertIn("Scene context match", target.match_reason)
+
+    def test_detection_label_alone_is_not_scene_evidence(self):
+        parsed = ParsedCommand(
+            raw_command="object in a parking lot",
+            target="umbrella",
+            landmark=None,
+            attributes={"area": "parking_lot"},
+        )
+        batch = DetectionBatch(
+            camera_id="cam_bbox_only",
+            detections=[
+                Detection(
+                    label="parking_lot",
+                    confidence=0.95,
+                    bbox=(0.0, 0.0, 100.0, 100.0),
+                    camera_id="cam_bbox_only",
+                )
+            ],
+            scene_attributes={},
+        )
+        self.assertEqual(TargetSelector._get_scene_score(parsed, batch), 0.0)
+        selected = TargetSelector.select_camera(parsed, [batch])
+        self.assertIsNone(selected)
+
+    def test_explicit_landmark_fallback_unchanged_with_scene_attrs(self):
+        parsed = ParsedCommand(
+            raw_command="tumbler on table",
+            target="tumbler",
+            landmark="table",
+            attributes={"area": "parking_lot"},
+        )
+        batch = DetectionBatch(
+            camera_id="cam_landmark",
+            detections=[
+                Detection(
+                    label="table",
+                    confidence=0.80,
+                    bbox=(10.0, 10.0, 50.0, 50.0),
+                    camera_id="cam_landmark",
+                )
+            ],
+            scene_attributes={"parking_lot": 0.99},
+        )
+        selected = TargetSelector.select_camera(parsed, [batch])
+        self.assertIsNotNone(selected)
+        self.assertEqual(selected.camera_id, "cam_landmark")
+        self.assertIn("fallback to landmark 'table'", selected.reason)
+        self.assertNotIn("scene_attributes", selected.reason)
+
+    def test_explicit_landmark_and_target_still_select(self):
+        parsed = ParsedCommand(
+            raw_command="tumbler near table",
+            target="tumbler",
+            landmark="table",
+            relation="near",
+        )
+        batch = DetectionBatch(
+            camera_id="cam_pair",
+            detections=[
+                Detection(
+                    label="tumbler",
+                    confidence=0.85,
+                    bbox=(20.0, 20.0, 40.0, 40.0),
+                    camera_id="cam_pair",
+                ),
+                Detection(
+                    label="table",
+                    confidence=0.90,
+                    bbox=(10.0, 10.0, 80.0, 80.0),
+                    camera_id="cam_pair",
+                ),
+            ],
+            scene_attributes={"parking_lot": 0.5},
+        )
+        selected_cam = TargetSelector.select_camera(parsed, [batch])
+        self.assertIsNotNone(selected_cam)
+        self.assertEqual(selected_cam.camera_id, "cam_pair")
+        selected = TargetSelector.select_target(parsed, batch)
+        self.assertIsNotNone(selected)
+        self.assertEqual(normalize_label(selected.detection.label), "tumbler")
+
+    def test_scene_attributes_default_empty_dict(self):
+        batch = DetectionBatch(camera_id="cam_default", detections=[])
+        self.assertEqual(batch.scene_attributes, {})
 
 
 if __name__ == "__main__":
