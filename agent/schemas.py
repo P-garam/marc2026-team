@@ -83,6 +83,7 @@ class DetectionBatch:
     image_width: Optional[int] = None
     image_height: Optional[int] = None
     detections: Sequence[Detection] = field(default_factory=list)
+    scene_attributes: Dict[str, float] = field(default_factory=dict)
 
 
 @dataclass

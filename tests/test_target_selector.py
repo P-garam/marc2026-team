@@ -355,55 +355,142 @@ class TestTargetSelector(unittest.TestCase):
         self.assertIsNotNone(selected_cam)
         self.assertEqual(selected_cam.camera_id, "cam_A")
 
-    def test_region_hint_fallback(self):
+    def test_scene_fallback_success(self):
+        """target 없음 + landmark 없음 + region_hint 있음 + matching scene_attributes 있음 -> scene evidence로 camera 선택 가능"""
         parsed = ParsedCommand(
-            raw_command="주차장에 있는 우산",
+            raw_command="주차장",
             target="umbrella",
             attributes={"area": "parking_lot"}
         )
         batch1 = DetectionBatch(
             camera_id="rig_1",
-            detections=[
-                Detection(label="bench", confidence=0.9, bbox=(10.0, 10.0, 20.0, 20.0), camera_id="rig_1"),
-            ]
+            detections=[Detection(label="bench", confidence=0.9, bbox=(10,10,20,20), camera_id="rig_1")],
+            scene_attributes={}
         )
         batch2 = DetectionBatch(
             camera_id="rig_2",
-            detections=[
-                Detection(label="parking_lot", confidence=0.9, bbox=(0.0, 0.0, 100.0, 100.0), camera_id="rig_2"),
-            ]
+            detections=[],
+            scene_attributes={"parking_lot": 0.9}
         )
         selected = TargetSelector.select_camera(parsed, [batch1, batch2])
-        # Rig 2 should be selected because it has parking_lot
         self.assertIsNotNone(selected)
         self.assertEqual(selected.camera_id, "rig_2")
-        self.assertIn("Target missing, fallback to region_hint 'parking_lot'", selected.reason)
+        self.assertIn("Target missing, fallback to scene region_hint 'parking lot'", selected.reason)
 
-    def test_region_hint_score_bonus(self):
+    def test_scene_fallback_empty_attributes_fails_safely(self):
+        """target 없음 + region_hint 있음 + scene_attributes={} -> 기존 bbox를 region으로 오인하지 않고 안전하게 실패"""
+        parsed = ParsedCommand(
+            raw_command="주차장",
+            target="umbrella",
+            attributes={"area": "parking_lot"}
+        )
+        batch = DetectionBatch(
+            camera_id="rig_1",
+            # If the vision model detects 'parking_lot' as a bbox but scene_attributes is empty
+            detections=[Detection(label="parking_lot", confidence=0.9, bbox=(0,0,100,100), camera_id="rig_1")],
+            scene_attributes={}
+        )
+        selected = TargetSelector.select_camera(parsed, [batch])
+        # It shouldn't fallback to the bbox because we removed bbox area matching. Score will be -2000.
+        self.assertIsNone(selected)
+
+    def test_scene_and_target_both_present(self):
+        """target 있음 + region_hint 있음 + scene_attributes 있음 -> target + scene evidence가 함께 ranking에 사용됨"""
         parsed = ParsedCommand(
             raw_command="우산",
             target="umbrella",
-            landmark=None,
-            relation=None,
             attributes={"area": "parking_lot"}
         )
         batch1 = DetectionBatch(
             camera_id="cam_no_parking",
-            detections=[
-                Detection(label="umbrella", confidence=0.8, bbox=(10.0, 10.0, 20.0, 20.0), camera_id="cam_no_parking"),
-            ]
+            detections=[Detection(label="umbrella", confidence=0.8, bbox=(10,10,20,20), camera_id="cam_no_parking")],
+            scene_attributes={}
         )
         batch2 = DetectionBatch(
             camera_id="cam_with_parking",
-            detections=[
-                Detection(label="umbrella", confidence=0.8, bbox=(10.0, 10.0, 20.0, 20.0), camera_id="cam_with_parking"),
-                Detection(label="parking_lot", confidence=0.9, bbox=(0.0, 0.0, 100.0, 100.0), camera_id="cam_with_parking"),
-            ]
+            detections=[Detection(label="umbrella", confidence=0.8, bbox=(10,10,20,20), camera_id="cam_with_parking")],
+            scene_attributes={"parking_lot": 0.9}
         )
         selected = TargetSelector.select_camera(parsed, [batch1, batch2])
-        self.assertIsNotNone(selected)
         self.assertEqual(selected.camera_id, "cam_with_parking")
         self.assertIn("Scene context match 'parking_lot'(+10)", selected.reason)
+
+    def test_explicit_landmark_regression(self):
+        """명시적 landmark가 있는 기존 command -> 기존 landmark/relation selection regression 없음"""
+        parsed = ParsedCommand(
+            raw_command="벤치 위의 우산",
+            target="umbrella",
+            landmark="bench",
+            relation="on"
+        )
+        batch = DetectionBatch(
+            camera_id="cam",
+            detections=[
+                Detection(label="umbrella", confidence=0.8, bbox=(10,0,20,10), camera_id="cam"),
+                Detection(label="bench", confidence=0.9, bbox=(0,10,30,20), camera_id="cam")
+            ],
+            scene_attributes={"parking_lot": 0.9}  # unrelated scene, shouldn't affect explicit landmark
+        )
+        target = TargetSelector.select_target(parsed, batch)
+        self.assertIsNotNone(target)
+        self.assertEqual(target.landmark_detection.label, "bench")
+        self.assertIn("Relation match 'on'", target.match_reason)
+
+    def test_implicit_anchor_filters_dynamic(self):
+        """implicit anchor -> target과 dynamic object 제외"""
+        parsed = ParsedCommand(
+            raw_command="주차장에 떨어진 텀블러",
+            target="tumbler",
+            attributes={"area": "parking_lot"}
+        )
+        target_det = Detection(label="tumbler", confidence=0.9, bbox=(10,10,20,20), camera_id="cam")
+        person_det = Detection(label="person", confidence=0.9, bbox=(0,0,200,200), camera_id="cam") # large dynamic
+        trash_can_det = Detection(label="trash_can", confidence=0.8, bbox=(50,50,100,100), camera_id="cam") # smaller static
+        
+        batch = DetectionBatch(
+            camera_id="cam",
+            detections=[target_det, person_det, trash_can_det],
+            scene_attributes={"parking_lot": 0.9}
+        )
+        target = TargetSelector.select_target(parsed, batch)
+        self.assertIsNotNone(target)
+        # Person is dynamic and should be penalized, so trash_can is selected as anchor
+        self.assertEqual(target.landmark, "trash_can")
+        self.assertEqual(target.landmark_detection, trash_can_det)
+
+    def test_implicit_anchor_no_candidate(self):
+        """implicit anchor 후보가 없음 -> 임의 객체 생성 없이 None"""
+        parsed = ParsedCommand(
+            raw_command="주차장에 떨어진 텀블러",
+            target="tumbler",
+            attributes={"area": "parking_lot"}
+        )
+        target_det = Detection(label="tumbler", confidence=0.9, bbox=(10,10,20,20), camera_id="cam")
+        batch = DetectionBatch(
+            camera_id="cam",
+            detections=[target_det], # no other objects
+            scene_attributes={"parking_lot": 0.9}
+        )
+        target = TargetSelector.select_target(parsed, batch)
+        self.assertIsNotNone(target)
+        self.assertIsNone(target.landmark)
+        self.assertIsNone(target.landmark_detection)
+
+    def test_scene_attributes_unrelated_ignored(self):
+        """scene_attributes에 unrelated scene만 존재 -> region match로 취급하지 않음"""
+        parsed = ParsedCommand(
+            raw_command="주차장",
+            target="umbrella",
+            attributes={"area": "parking_lot"}
+        )
+        batch = DetectionBatch(
+            camera_id="rig_1",
+            detections=[],
+            scene_attributes={"lobby": 0.9}
+        )
+        selected = TargetSelector.select_camera(parsed, [batch])
+        self.assertIsNone(selected)
+
 
 if __name__ == "__main__":
     unittest.main()

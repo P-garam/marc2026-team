@@ -159,6 +159,47 @@ class TargetSelector:
         return score, reasons
 
     @classmethod
+    def discover_salient_anchor(
+        cls,
+        detection_batch: DetectionBatch,
+        target_cand: Optional[Detection] = None
+    ) -> Optional[Detection]:
+        """Discover the most salient background/structural object to act as a scene anchor.
+        
+        Evaluates detections based on their bounding box area and confidence, 
+        penalizing dynamic objects like 'person' to prefer structural landmarks.
+        """
+        best_anchor = None
+        best_salience = -1.0
+        
+        dynamic_labels = {"person", "dog", "cat", "bicycle", "car"}  # 'car' might be static but often moves. Let's penalize person/animals first.
+        # Wait, the user mentioned police_car as a good anchor. We shouldn't penalize all cars.
+        dynamic_labels = {"person", "dog", "cat", "bird"}
+
+        for det in detection_batch.detections:
+            if target_cand and det is target_cand:
+                continue
+            
+            # Area calculation
+            w = max(0, det.bbox[2] - det.bbox[0])
+            h = max(0, det.bbox[3] - det.bbox[1])
+            area = w * h
+            if area <= 0:
+                continue
+
+            salience = area * det.confidence
+            
+            # Penalize or exclude dynamic objects
+            if normalize_label(det.label) in dynamic_labels:
+                continue
+                
+            if salience > best_salience:
+                best_salience = salience
+                best_anchor = det
+                
+        return best_anchor
+
+    @classmethod
     def select_target(
         cls,
         parsed_command: ParsedCommand,
@@ -197,8 +238,8 @@ class TargetSelector:
         has_region_hint = False
         if region_hint:
             norm_region = normalize_label(region_hint)
-            for det in detection_batch.detections:
-                if normalize_label(det.label) == norm_region:
+            for k, v in detection_batch.scene_attributes.items():
+                if normalize_label(k) == norm_region and v > 0.0:
                     has_region_hint = True
                     break
 
@@ -220,10 +261,19 @@ class TargetSelector:
         if best_target is None:
             return None
 
+        # 앵커 동적 발굴: 명시적 랜드마크가 없지만 region_hint로 인해 씬 컨텍스트가 활성화되었을 경우
         final_landmark = parsed_command.landmark
         final_relation = parsed_command.relation
 
-        # Implicit scene anchor dynamic promotion
+        if not final_landmark and has_region_hint:
+            salient_anchor = cls.discover_salient_anchor(detection_batch, target_cand=best_target)
+            if salient_anchor:
+                best_landmark = salient_anchor
+                final_landmark = salient_anchor.label
+                final_relation = "in"  # 'parking_lot' 등의 area 안에 있는 가장 눈에 띄는 객체를 앵커로 삼음
+                logger.info(f"[TargetSelection Debug] Discovered salient anchor: {final_landmark}")
+
+        # Implicit scene anchor dynamic promotion (Vision fallback)
         if not final_landmark and best_target.near_landmark:
             final_landmark = best_target.near_landmark
             final_relation = "near"
@@ -310,7 +360,7 @@ class TargetSelector:
         narrowed_batches = cls.narrow_cameras(parsed_command, batches)
 
         for batch in narrowed_batches:
-            if not batch.detections:
+            if not batch.detections and not batch.scene_attributes:
                 continue
 
             desired_landmark = normalize_label(parsed_command.landmark) if parsed_command.landmark else None
@@ -333,14 +383,15 @@ class TargetSelector:
 
             region_hint = parsed_command.attributes.get("area") if parsed_command.attributes else None
             has_region_hint = False
-            region_det = None
+            scene_score = 0.0
             if region_hint:
                 norm_region = normalize_label(region_hint)
-                for det in batch.detections:
-                    if normalize_label(det.label) == norm_region:
-                        has_region_hint = True
-                        if region_det is None or det.confidence > region_det.confidence:
-                            region_det = det
+                for k, v in batch.scene_attributes.items():
+                    if normalize_label(k) == norm_region:
+                        if v > scene_score:
+                            scene_score = v
+                if scene_score > 0.0:
+                    has_region_hint = True
 
             batch_highest_score = -2000.0
             batch_best_reason = ""
@@ -353,12 +404,12 @@ class TargetSelector:
                     if score > batch_highest_score:
                         batch_highest_score = score
                         batch_best_reason = f"Target missing, fallback to landmark '{l_cand.label}' conf({round(l_cand.confidence, 2)})"
-            elif not target_cands and not desired_landmark and has_region_hint and region_det:
-                # 타겟도 명시적 랜드마크도 없지만 region_hint가 탐지된 경우 Fallback 스코어 부여
-                score = (region_det.confidence * 100.0) - 1000.0
+            elif not target_cands and not desired_landmark and has_region_hint:
+                # 타겟도 명시적 랜드마크도 없지만 region_hint가 scene_attributes에서 탐지된 경우 Fallback 스코어 부여
+                score = (scene_score * 100.0) - 1000.0
                 if score > batch_highest_score:
                     batch_highest_score = score
-                    batch_best_reason = f"Target missing, fallback to region_hint '{region_det.label}' conf({round(region_det.confidence, 2)})"
+                    batch_best_reason = f"Target missing, fallback to scene region_hint '{norm_region}' conf({round(scene_score, 2)})"
             else:
                 for t_cand in target_cands:
                     for l_cand in landmark_cands:
@@ -369,7 +420,7 @@ class TargetSelector:
 
             logger.info(
                 f"[CameraSelection Debug] camera_id={batch.camera_id} | region_hint={region_hint} | "
-                f"matched_region={region_det.label if region_det else None} | "
+                f"has_scene_hint={has_region_hint} (score={round(scene_score, 2)}) | "
                 f"final_score={round(batch_highest_score, 2)} | reason={batch_best_reason}"
             )
 
