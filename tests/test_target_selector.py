@@ -355,6 +355,56 @@ class TestTargetSelector(unittest.TestCase):
         self.assertIsNotNone(selected_cam)
         self.assertEqual(selected_cam.camera_id, "cam_A")
 
+    def test_region_hint_fallback(self):
+        parsed = ParsedCommand(
+            raw_command="주차장에 있는 우산",
+            target="umbrella",
+            attributes={"area": "parking_lot"}
+        )
+        batch1 = DetectionBatch(
+            camera_id="rig_1",
+            detections=[
+                Detection(label="bench", confidence=0.9, bbox=(10.0, 10.0, 20.0, 20.0), camera_id="rig_1"),
+            ]
+        )
+        batch2 = DetectionBatch(
+            camera_id="rig_2",
+            detections=[
+                Detection(label="parking_lot", confidence=0.9, bbox=(0.0, 0.0, 100.0, 100.0), camera_id="rig_2"),
+            ]
+        )
+        selected = TargetSelector.select_camera(parsed, [batch1, batch2])
+        # Rig 2 should be selected because it has parking_lot
+        self.assertIsNotNone(selected)
+        self.assertEqual(selected.camera_id, "rig_2")
+        self.assertIn("Target missing, fallback to region_hint 'parking_lot'", selected.reason)
+
+    def test_region_hint_score_bonus(self):
+        parsed = ParsedCommand(
+            raw_command="우산",
+            target="umbrella",
+            landmark=None,
+            relation=None,
+            attributes={"area": "parking_lot"}
+        )
+        batch1 = DetectionBatch(
+            camera_id="cam_no_parking",
+            detections=[
+                Detection(label="umbrella", confidence=0.8, bbox=(10.0, 10.0, 20.0, 20.0), camera_id="cam_no_parking"),
+            ]
+        )
+        batch2 = DetectionBatch(
+            camera_id="cam_with_parking",
+            detections=[
+                Detection(label="umbrella", confidence=0.8, bbox=(10.0, 10.0, 20.0, 20.0), camera_id="cam_with_parking"),
+                Detection(label="parking_lot", confidence=0.9, bbox=(0.0, 0.0, 100.0, 100.0), camera_id="cam_with_parking"),
+            ]
+        )
+        selected = TargetSelector.select_camera(parsed, [batch1, batch2])
+        self.assertIsNotNone(selected)
+        self.assertEqual(selected.camera_id, "cam_with_parking")
+        self.assertIn("Scene context match 'parking_lot'(+10)", selected.reason)
+
 if __name__ == "__main__":
     unittest.main()
 

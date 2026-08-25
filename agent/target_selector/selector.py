@@ -76,7 +76,8 @@ class TargetSelector:
         cls,
         target_cand: Detection,
         landmark_cand: Optional[Detection],
-        parsed_command: ParsedCommand
+        parsed_command: ParsedCommand,
+        has_region_hint: bool = False
     ) -> Tuple[float, List[str]]:
         """Score a specific (target, landmark) pair."""
         score = target_cand.confidence * 100.0
@@ -141,6 +142,13 @@ class TargetSelector:
                 score += 20.0
                 reasons.append(f"Implicit scene anchor '{target_cand.near_landmark}'(+20)")
 
+            # 3-2. Scene Context (Region Hint)
+            # If the vision model detected the region_hint anywhere in the scene, boost this target slightly.
+            if has_region_hint:
+                score += 10.0
+                region_name = attributes.get("area", "region")
+                reasons.append(f"Scene context match '{region_name}'(+10)")
+
         # 4. Attribute matching
         cand_attr = target_cand.attributes or {}
         if "landmark_color" in attributes and "landmark_color" in cand_attr:
@@ -182,9 +190,18 @@ class TargetSelector:
         highest_score = -1000.0
         best_reason = ""
 
+        region_hint = parsed_command.attributes.get("area") if parsed_command.attributes else None
+        has_region_hint = False
+        if region_hint:
+            norm_region = normalize_label(region_hint)
+            for det in detection_batch.detections:
+                if normalize_label(det.label) == norm_region:
+                    has_region_hint = True
+                    break
+
         for t_cand in target_cands:
             for l_cand in landmark_cands:
-                score, reasons = cls.score_pair(t_cand, l_cand, parsed_command)
+                score, reasons = cls.score_pair(t_cand, l_cand, parsed_command, has_region_hint=has_region_hint)
                 if score > highest_score:
                     highest_score = score
                     best_target = t_cand
@@ -302,6 +319,17 @@ class TargetSelector:
             if not landmark_cands:
                 landmark_cands = [None]
 
+            region_hint = parsed_command.attributes.get("area") if parsed_command.attributes else None
+            has_region_hint = False
+            region_det = None
+            if region_hint:
+                norm_region = normalize_label(region_hint)
+                for det in batch.detections:
+                    if normalize_label(det.label) == norm_region:
+                        has_region_hint = True
+                        if region_det is None or det.confidence > region_det.confidence:
+                            region_det = det
+
             batch_highest_score = -2000.0
             batch_best_reason = ""
 
@@ -313,10 +341,16 @@ class TargetSelector:
                     if score > batch_highest_score:
                         batch_highest_score = score
                         batch_best_reason = f"Target missing, fallback to landmark '{l_cand.label}' conf({round(l_cand.confidence, 2)})"
+            elif not target_cands and not desired_landmark and has_region_hint and region_det:
+                # 타겟도 명시적 랜드마크도 없지만 region_hint가 탐지된 경우 Fallback 스코어 부여
+                score = (region_det.confidence * 100.0) - 1000.0
+                if score > batch_highest_score:
+                    batch_highest_score = score
+                    batch_best_reason = f"Target missing, fallback to region_hint '{region_det.label}' conf({round(region_det.confidence, 2)})"
             else:
                 for t_cand in target_cands:
                     for l_cand in landmark_cands:
-                        score, reasons = cls.score_pair(t_cand, l_cand, parsed_command)
+                        score, reasons = cls.score_pair(t_cand, l_cand, parsed_command, has_region_hint=has_region_hint)
                         if score > batch_highest_score:
                             batch_highest_score = score
                             batch_best_reason = ", ".join(reasons)
