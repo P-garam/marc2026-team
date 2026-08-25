@@ -60,6 +60,14 @@ class TargetSelector:
                     return False
 
             return is_close
+        elif relation in ("on", "above"):
+            # Target's bottom should be near the landmark's top.
+            # We allow target's bottom to be within the upper half of the landmark bounding box
+            # to account for 3D projection/overlapping.
+            y_match = abs(ty_max - ly_min) <= (l_height * 0.5)
+            # Horizontally, target center should be within landmark bounds (with some margin)
+            x_match = (t_cx >= lx_min - t_width) and (t_cx <= lx_max + t_width)
+            return y_match and x_match
 
         return None
 
@@ -126,6 +134,12 @@ class TargetSelector:
                     reasons.append(f"Proximity to '{desired_landmark}' (Vision)(+45)")
                 else:
                     score -= 10.0
+        else:
+            # 3-1. Implicit Anchor Grounding
+            # If no explicit landmark was given (e.g. area-only), we can use the target's near_landmark as an implicit anchor.
+            if target_cand.near_landmark:
+                score += 20.0
+                reasons.append(f"Implicit scene anchor '{target_cand.near_landmark}'(+20)")
 
         # 4. Attribute matching
         cand_attr = target_cand.attributes or {}
@@ -180,6 +194,22 @@ class TargetSelector:
         if best_target is None:
             return None
 
+        final_landmark = parsed_command.landmark
+        final_relation = parsed_command.relation
+
+        # Implicit scene anchor dynamic promotion
+        if not final_landmark and best_target.near_landmark:
+            final_landmark = best_target.near_landmark
+            final_relation = "near"
+
+            # Try to resolve landmark_detection for this implicit anchor
+            if best_landmark is None:
+                implicit_l = normalize_label(final_landmark)
+                for det in detection_batch.detections:
+                    if normalize_label(det.label) == implicit_l:
+                        best_landmark = det
+                        break
+
         rep_pixel = cls.get_representative_pixel(best_target)
 
         return SelectedTarget(
@@ -188,8 +218,8 @@ class TargetSelector:
             selection_score=round(highest_score, 2),
             landmark_detection=best_landmark,
             match_reason=best_reason,
-            landmark=parsed_command.landmark,
-            relation=parsed_command.relation,
+            landmark=final_landmark,
+            relation=final_relation,
             situation=parsed_command.situation
         )
 

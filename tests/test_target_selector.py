@@ -137,6 +137,41 @@ class TestTargetSelector(unittest.TestCase):
         self.assertEqual(selected.detection.bbox[3], 55.0)  # Valid beside person chosen
         self.assertIn("Relation match 'beside'(+30)", selected.match_reason)
 
+    def test_relation_on_scoring(self):
+        parsed = ParsedCommand(raw_command="위에", target="tumbler", landmark="bench", relation="on")
+        batch = DetectionBatch(
+            camera_id="cam_01",
+            detections=[
+                # bench height = 40 (10 to 50), ly_min = 10, lx_min = 90, lx_max = 110
+                Detection(label="bench", confidence=1.0, bbox=(90.0, 10.0, 110.0, 50.0), camera_id="cam_01"),
+                # tumbler ty_max = 10. ly_min is 10. diff = 0. t_cx = 100. valid!
+                Detection(label="tumbler", confidence=1.0, bbox=(95.0, 0.0, 105.0, 10.0), camera_id="cam_01")
+            ]
+        )
+        selected = TargetSelector.select_target(parsed, batch)
+        self.assertIsNotNone(selected)
+        self.assertEqual(selected.detection.label, "tumbler")
+        self.assertIn("Relation match 'on'(+30)", selected.match_reason)
+
+    def test_implicit_anchor_grounding(self):
+        parsed = ParsedCommand(raw_command="우산", target="umbrella", landmark=None, relation=None)
+        batch = DetectionBatch(
+            camera_id="cam_01",
+            detections=[
+                Detection(label="police car", confidence=1.0, bbox=(10.0, 10.0, 50.0, 50.0), camera_id="cam_01"),
+                Detection(label="umbrella", confidence=0.8, bbox=(200.0, 200.0, 210.0, 210.0), camera_id="cam_01"), # Far away
+                Detection(label="umbrella", confidence=0.8, bbox=(60.0, 10.0, 70.0, 50.0), camera_id="cam_01", near_landmark="police car") # implicitly near
+            ]
+        )
+        selected = TargetSelector.select_target(parsed, batch)
+        self.assertIsNotNone(selected)
+        self.assertEqual(selected.detection.bbox[0], 60.0) # The one with near_landmark
+        self.assertEqual(selected.landmark, "police car")
+        self.assertEqual(selected.relation, "near")
+        self.assertIsNotNone(selected.landmark_detection)
+        self.assertEqual(selected.landmark_detection.label, "police car")
+        self.assertIn("Implicit scene anchor", selected.match_reason)
+
     def test_select_target_no_landmark(self):
         parsed = ParsedCommand(
             raw_command="사람을 찾아라",
