@@ -93,6 +93,7 @@ class CommandParser:
     @classmethod
     def parse(cls, voice_command: str) -> ParsedCommand:
         """Parse a natural language voice command into a structured ParsedCommand object."""
+        attributes = {}
         text = voice_command.strip()
         text_lower = text.lower()
 
@@ -125,6 +126,7 @@ class CommandParser:
         landmark = None
         best_l_score = -1.0
         best_l_idxs: List[int] = []
+        best_l_saliency = 1.0
 
         for l_key, config in cls.LANDMARK_MAP.items():
             keywords = config["keywords"]
@@ -156,6 +158,12 @@ class CommandParser:
                     best_l_score = score
                     landmark = l_key
                     best_l_idxs = l_idxs
+                    best_l_saliency = saliency
+
+        # If the best landmark is an area (saliency < 1.0), demote it to an attribute
+        if landmark and best_l_saliency < 1.0:
+            attributes["area"] = landmark
+            landmark = None
 
         # 3.5 Select Relation closest to the chosen landmark
         relation = None
@@ -183,7 +191,6 @@ class CommandParser:
                     break
 
         # 5. Attributes Extraction (colors, etc.)
-        attributes = {}
         found_colors = []
         for color, keywords in cls.COLOR_MAP.items():
             for kw in keywords:

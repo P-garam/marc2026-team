@@ -44,7 +44,8 @@ class TestCommandParser(unittest.TestCase):
         cmd = "Find the person collapsed on the parking lot floor."
         result = CommandParser.parse(cmd)
         self.assertEqual(result.target, "person")
-        self.assertEqual(result.landmark, "parking_lot")
+        self.assertIsNone(result.landmark)
+        self.assertEqual(result.attributes.get("area"), "parking_lot")
         self.assertEqual(result.situation, "emergency")
 
     def test_english_mock_accident_immobile(self):
@@ -64,7 +65,8 @@ class TestCommandParser(unittest.TestCase):
         cmd = "Pick up the tumbler dropped on the parking lot floor and bring it to the owner."
         result = CommandParser.parse(cmd)
         self.assertEqual(result.target, "tumbler")
-        self.assertEqual(result.landmark, "parking_lot")
+        self.assertIsNone(result.landmark)
+        self.assertEqual(result.attributes.get("area"), "parking_lot")
 
     def test_stage2_umbrella_beside_vending(self):
         cmd = "Pick up the umbrella beside the vending machine and bring it to the owner."
@@ -148,6 +150,14 @@ class TestCommandParser(unittest.TestCase):
         self.assertEqual(result.target, "tumbler")
         self.assertEqual(result.landmark, "bench")
         self.assertEqual(result.relation, "near")
+
+    def test_area_landmark_demotion(self):
+        """Verify that a landmark with saliency < 1.0 is demoted to attributes['area'] and landmark becomes None."""
+        cmd = "Find the umbrella dropped in the empty parking space."
+        result = CommandParser.parse(cmd)
+        self.assertEqual(result.target, "umbrella")
+        self.assertIsNone(result.landmark)
+        self.assertEqual(result.attributes.get("area"), "parking_lot")
 
 
 if __name__ == "__main__":
