@@ -171,6 +171,9 @@ class TargetSelector:
         desired_landmark = normalize_label(parsed_command.landmark) if parsed_command.landmark else None
         target_type = normalize_label(parsed_command.target)
 
+        det_labels = [det.label for det in detection_batch.detections]
+        logger.info(f"[TargetSelection Debug] camera_id={detection_batch.camera_id} received {len(det_labels)} detections: {det_labels}")
+
         target_cands = []
         landmark_cands = []
 
@@ -207,6 +210,12 @@ class TargetSelector:
                     best_target = t_cand
                     best_landmark = l_cand
                     best_reason = ", ".join(reasons)
+
+        logger.info(
+            f"[TargetSelection Debug] camera_id={detection_batch.camera_id} | target={target_type} | "
+            f"region_hint={region_hint} | has_region_hint={has_region_hint} | "
+            f"final_score={round(highest_score, 2)} | reason={best_reason}"
+        )
 
         if best_target is None:
             return None
@@ -307,6 +316,9 @@ class TargetSelector:
             desired_landmark = normalize_label(parsed_command.landmark) if parsed_command.landmark else None
             target_type = normalize_label(parsed_command.target)
 
+            det_labels = [det.label for det in batch.detections]
+            logger.info(f"[CameraSelection Debug] camera_id={batch.camera_id} received {len(det_labels)} detections: {det_labels}")
+
             target_cands = []
             landmark_cands = []
             for det in batch.detections:
@@ -354,6 +366,12 @@ class TargetSelector:
                         if score > batch_highest_score:
                             batch_highest_score = score
                             batch_best_reason = ", ".join(reasons)
+
+            logger.info(
+                f"[CameraSelection Debug] camera_id={batch.camera_id} | region_hint={region_hint} | "
+                f"matched_region={region_det.label if region_det else None} | "
+                f"final_score={round(batch_highest_score, 2)} | reason={batch_best_reason}"
+            )
 
             if batch_highest_score > best_score:
                 best_score = batch_highest_score
