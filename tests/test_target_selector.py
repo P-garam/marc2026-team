@@ -798,6 +798,130 @@ class TestRankCameras(unittest.TestCase):
             self.assertEqual(ranked[0].score, selected.score)
 
 
+class SceneMagnitudeRankingTests(unittest.TestCase):
+    """P1.1: preserve positive scene magnitude (scene_score * 100) across ranking paths."""
+
+    AREA = "parking_lot"
+
+    def _parsed(self, *, landmark=None, relation=None):
+        return ParsedCommand(
+            raw_command="x",
+            target="umbrella",
+            landmark=landmark,
+            relation=relation,
+            attributes={"area": self.AREA},
+        )
+
+    def _det(self, camera_id, label, conf, bbox=(20.0, 20.0, 40.0, 40.0)):
+        return Detection(
+            label=label,
+            confidence=conf,
+            bbox=bbox,
+            camera_id=camera_id,
+        )
+
+    def _batch(self, camera_id, detections, scene_score=None, scene_key=None):
+        attrs = {}
+        if scene_score is not None:
+            attrs[scene_key or self.AREA] = scene_score
+        return DetectionBatch(
+            camera_id=camera_id,
+            detections=tuple(detections),
+            scene_attributes=attrs,
+        )
+
+    def _raw_score(self, parsed, batch):
+        scored = TargetSelector._score_camera_batch(parsed, batch)
+        self.assertIsNotNone(scored)
+        return scored[0]
+
+    def test_target_no_landmark_preserves_scene_magnitude(self):
+        parsed = self._parsed()
+        dets = [self._det("cam", "umbrella", 0.50)]
+        score_a = self._raw_score(parsed, self._batch("cam_a", dets, 0.30))
+        score_b = self._raw_score(parsed, self._batch("cam_b", dets, 0.15))
+        # base: 50 + 50 = 100; bonus: scene * 100
+        self.assertEqual(score_a, 130.0)
+        self.assertEqual(score_b, 115.0)
+        self.assertGreater(score_a, score_b)
+
+    def test_target_and_landmark_preserves_scene_magnitude(self):
+        parsed = self._parsed(landmark="bench", relation="near")
+        dets = [
+            self._det("cam", "umbrella", 0.50, bbox=(20.0, 20.0, 40.0, 40.0)),
+            self._det("cam", "bench", 0.70, bbox=(10.0, 10.0, 80.0, 80.0)),
+        ]
+        score_a = self._raw_score(parsed, self._batch("cam_a", dets, 0.30))
+        score_b = self._raw_score(parsed, self._batch("cam_b", dets, 0.15))
+        # base: 50+50+45+30 = 175; bonus: scene * 100
+        self.assertEqual(score_a, 205.0)
+        self.assertEqual(score_b, 190.0)
+        self.assertGreater(score_a, score_b)
+
+    def test_landmark_only_preserves_scene_magnitude(self):
+        parsed = self._parsed(landmark="bench")
+        dets = [self._det("cam", "bench", 0.70)]
+        score_a = self._raw_score(parsed, self._batch("cam_a", dets, 0.30))
+        score_b = self._raw_score(parsed, self._batch("cam_b", dets, 0.15))
+        # base: 70 - 1000 = -930; bonus: scene * 100
+        self.assertEqual(score_a, -900.0)
+        self.assertEqual(score_b, -915.0)
+        self.assertGreater(score_a, score_b)
+
+    def test_scene_only_fallback_unchanged_magnitude(self):
+        parsed = self._parsed()
+        score_a = self._raw_score(parsed, self._batch("cam_a", [], 0.30))
+        score_b = self._raw_score(parsed, self._batch("cam_b", [], 0.15))
+        self.assertEqual(score_a, -970.0)
+        self.assertEqual(score_b, -985.0)
+        self.assertGreater(score_a, score_b)
+
+    def test_equal_scene_keeps_visual_evidence_order(self):
+        parsed = self._parsed()
+        weak = self._batch("cam_weak", [self._det("cam_weak", "umbrella", 0.40)], 0.25)
+        strong = self._batch("cam_strong", [self._det("cam_strong", "umbrella", 0.80)], 0.25)
+        ranked = TargetSelector.rank_cameras(parsed, [weak, strong])
+        self.assertEqual([c.camera_id for c in ranked], ["cam_strong", "cam_weak"])
+        self.assertEqual(ranked[0].score, 155.0)  # 80+50+25
+        self.assertEqual(ranked[1].score, 115.0)  # 40+50+25
+
+    def test_scene_absent_matches_pre_magnitude_ranking(self):
+        parsed = self._parsed()
+        weak = self._batch("cam_weak", [self._det("cam_weak", "umbrella", 0.40)])
+        strong = self._batch("cam_strong", [self._det("cam_strong", "umbrella", 0.80)])
+        ranked = TargetSelector.rank_cameras(parsed, [weak, strong])
+        self.assertEqual([c.camera_id for c in ranked], ["cam_strong", "cam_weak"])
+        self.assertEqual(ranked[0].score, 130.0)  # 80+50, no scene bonus
+        self.assertEqual(ranked[1].score, 90.0)
+
+    def test_scene_zero_no_bonus(self):
+        parsed = self._parsed()
+        batch = self._batch("cam", [self._det("cam", "umbrella", 0.50)], 0.0)
+        self.assertEqual(self._raw_score(parsed, batch), 100.0)
+
+    def test_scene_negative_no_penalty_on_target_path(self):
+        parsed = self._parsed()
+        # _get_scene_score never promotes negatives above 0; consumer must also
+        # refuse to invent a penalty if a negative magnitude is passed through.
+        self.assertEqual(TargetSelector._scene_evidence_bonus(-0.20), 0.0)
+        det = self._det("cam", "umbrella", 0.50)
+        score, _ = TargetSelector.score_pair(det, None, parsed, scene_score=-0.20)
+        self.assertEqual(score, 100.0)
+        batch = self._batch("cam", [det], -0.20)
+        self.assertEqual(self._raw_score(parsed, batch), 100.0)
+
+    def test_unrelated_scene_key_no_bonus(self):
+        parsed = self._parsed()
+        batch = self._batch(
+            "cam",
+            [self._det("cam", "umbrella", 0.50)],
+            scene_score=0.90,
+            scene_key="road",
+        )
+        self.assertEqual(TargetSelector._get_scene_score(parsed, batch), 0.0)
+        self.assertEqual(self._raw_score(parsed, batch), 100.0)
+
+
 if __name__ == "__main__":
     unittest.main()
 

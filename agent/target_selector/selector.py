@@ -69,6 +69,17 @@ class TargetSelector:
         return best
 
     @classmethod
+    def _scene_evidence_bonus(cls, scene_score: float) -> float:
+        """Positive scene magnitude bonus sharing the scene-only fallback scale.
+
+        Reuses ``scene_score * 100`` from the target-missing scene-only path.
+        Non-positive scores contribute no bonus (no new penalty on evidence paths).
+        """
+        if scene_score > 0.0:
+            return scene_score * 100.0
+        return 0.0
+
+    @classmethod
     def check_relation(cls, target_bbox: Tuple[float, float, float, float], landmark_bbox: Tuple[float, float, float, float], relation: str) -> Optional[bool]:
         """Check if target and landmark satisfy the given relation based on 2D bounding boxes. Returns None if relation is unsupported."""
         tx_min, ty_min, tx_max, ty_max = target_bbox
@@ -119,7 +130,7 @@ class TargetSelector:
         target_cand: Detection,
         landmark_cand: Optional[Detection],
         parsed_command: ParsedCommand,
-        has_region_hint: bool = False
+        scene_score: float = 0.0,
     ) -> Tuple[float, List[str]]:
         """Score a specific (target, landmark) pair."""
         score = target_cand.confidence * 100.0
@@ -184,11 +195,12 @@ class TargetSelector:
                 score += 20.0
                 reasons.append(f"Implicit scene anchor '{target_cand.near_landmark}'(+20)")
 
-            # 3-2. Scene Context (region hint vs scene_attributes)
-            if has_region_hint:
-                score += 10.0
-                region_name = attributes.get("area", "region")
-                reasons.append(f"Scene context match '{region_name}'(+10)")
+        # 3-2. Scene Context magnitude (same scale as scene-only fallback: *100)
+        scene_bonus = cls._scene_evidence_bonus(scene_score)
+        if scene_bonus > 0.0:
+            score += scene_bonus
+            region_name = attributes.get("area", "region")
+            reasons.append(f"Scene context match '{region_name}'(+{round(scene_bonus, 2)})")
 
         # 4. Attribute matching
         cand_attr = target_cand.attributes or {}
@@ -237,7 +249,7 @@ class TargetSelector:
 
         for t_cand in target_cands:
             for l_cand in landmark_cands:
-                score, reasons = cls.score_pair(t_cand, l_cand, parsed_command, has_region_hint=has_region_hint)
+                score, reasons = cls.score_pair(t_cand, l_cand, parsed_command, scene_score=scene_score)
                 if score > highest_score:
                     highest_score = score
                     best_target = t_cand
@@ -383,11 +395,13 @@ class TargetSelector:
             # 실제 타겟 탐지 스코어보다는 낮지만, 아무것도 없는(-2000.0) 상태보다는 높게 설정
             for l_cand in landmark_cands:
                 score = (l_cand.confidence * 100.0) - 1000.0
+                score += cls._scene_evidence_bonus(scene_score)
                 if score > batch_highest_score:
                     batch_highest_score = score
                     batch_best_reason = f"Target missing, fallback to landmark '{l_cand.label}' conf({round(l_cand.confidence, 2)})"
         elif not target_cands and not desired_landmark and has_region_hint:
             # Target and explicit landmark missing; Vision scene_attributes match region hint.
+            # Keep legacy semantics: scene_score * 100 - 1000 (do not double-apply bonus).
             score = (scene_score * 100.0) - 1000.0
             if score > batch_highest_score:
                 batch_highest_score = score
@@ -398,7 +412,7 @@ class TargetSelector:
         else:
             for t_cand in target_cands:
                 for l_cand in landmark_cands:
-                    score, reasons = cls.score_pair(t_cand, l_cand, parsed_command, has_region_hint=has_region_hint)
+                    score, reasons = cls.score_pair(t_cand, l_cand, parsed_command, scene_score=scene_score)
                     if score > batch_highest_score:
                         batch_highest_score = score
                         batch_best_reason = ", ".join(reasons)
