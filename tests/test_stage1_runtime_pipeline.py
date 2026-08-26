@@ -7,6 +7,7 @@ select_target → CT mock boundary → Builder → GroundingResult via
 
 from __future__ import annotations
 
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -3732,6 +3733,300 @@ class TestStage1CameraTargetPreservation(unittest.TestCase):
         self.assertEqual(pipeline.last_trace.target_roi_rescue_calls, 0)
         self.assertEqual(pipeline.last_trace.target_camera_rescue_calls, 1)
         self.assertFalse(pipeline.last_trace.used_preserved_camera_target)
+
+
+class TestDelayedCameraCommitment(unittest.TestCase):
+    """Top-K delayed commitment orchestration (K default remains 1)."""
+
+    def tearDown(self):
+        for key in (
+            "MARC_CAMERA_TOP_K",
+            "MARC_MUG_RESCUE_R01",
+            "MARC_LANDMARK_ROI_R01",
+            "MARC_LANDMARK_CAMERA_TARGET_RESCUE_R01",
+        ):
+            os.environ.pop(key, None)
+
+    def _det(self, camera_id, label, conf, bbox=(10.0, 10.0, 40.0, 40.0), **kwargs):
+        return Detection(
+            label=label,
+            confidence=conf,
+            bbox=bbox,
+            camera_id=camera_id,
+            representative_pixel=(
+                (bbox[0] + bbox[2]) / 2.0,
+                bbox[3],
+            ),
+            **kwargs,
+        )
+
+    def _pipeline_multi_precise(
+        self,
+        *,
+        lightweight,
+        precise_by_camera,
+        frames=None,
+    ):
+        precise_calls: List[str] = []
+        ct_calls: List[str] = []
+        builder_calls: List[str] = []
+
+        initial_frames = list(frames) if frames is not None else [
+            _frame(batch.camera_id, tag=b"\x01") for batch in lightweight
+        ]
+
+        def frame_provider(_client):
+            return list(initial_frames)
+
+        def precise_frame_provider(_client, camera_id: str):
+            return _frame(camera_id, tag=b"\x03")
+
+        def lightweight_vision(frames_in):
+            return list(lightweight)
+
+        def precise_vision(frame: RGBFrame):
+            precise_calls.append(frame.camera_id)
+            batch = precise_by_camera.get(frame.camera_id)
+            if batch is None:
+                return _batch(frame.camera_id, [])
+            return batch
+
+        camera_ids = sorted(
+            {
+                *(batch.camera_id for batch in lightweight),
+                *precise_by_camera.keys(),
+                *(frame.camera_id for frame in initial_frames),
+            }
+        )
+        real_transform = __import__(
+            "agent.coordinate_transformer", fromlist=["transform_selected_target"]
+        ).transform_selected_target
+        real_builder = __import__(
+            "agent.result_builder", fromlist=["build_grounding_result"]
+        ).build_grounding_result
+
+        def counting_transform(selected, batch, intrinsics, pose_provider):
+            ct_calls.append(batch.camera_id)
+            return real_transform(selected, batch, intrinsics, pose_provider)
+
+        def counting_builder(*args, **kwargs):
+            builder_calls.append(str(kwargs.get("camera_selection_id")))
+            return real_builder(*args, **kwargs)
+
+        pipeline = Stage1RuntimePipeline(
+            pose_provider=make_mock_pose_provider(camera_ids=camera_ids),
+            frame_provider=frame_provider,
+            precise_frame_provider=precise_frame_provider,
+            intrinsics_provider=lambda _c, _id: INTRINSICS,
+            lightweight_vision=lightweight_vision,
+            precise_vision=precise_vision,
+        )
+        pipeline._precise_calls = precise_calls  # type: ignore[attr-defined]
+        pipeline._ct_calls = ct_calls  # type: ignore[attr-defined]
+        pipeline._builder_calls = builder_calls  # type: ignore[attr-defined]
+        self._counting_transform = counting_transform
+        self._counting_builder = counting_builder
+        return pipeline
+
+    def test_k1_default_single_precise(self):
+        os.environ.pop("MARC_CAMERA_TOP_K", None)
+        cam_a, cam_b = "camera_A", "camera_B"
+        light = [
+            _batch(
+                cam_a,
+                [self._det(cam_a, "mug", 0.90), self._det(cam_a, "bench", 0.50)],
+            ),
+            _batch(
+                cam_b,
+                [self._det(cam_b, "mug", 0.40), self._det(cam_b, "bench", 0.50)],
+            ),
+        ]
+        precise_by = {
+            cam_a: _batch(
+                cam_a,
+                [self._det(cam_a, "mug", 0.90), self._det(cam_a, "bench", 0.50)],
+            ),
+            cam_b: _batch(
+                cam_b,
+                [self._det(cam_b, "mug", 0.95), self._det(cam_b, "bench", 0.90)],
+            ),
+        }
+        pipeline = self._pipeline_multi_precise(
+            lightweight=light, precise_by_camera=precise_by
+        )
+        with mock.patch(
+            "agent.stage1_runtime.transform_selected_target",
+            side_effect=self._counting_transform,
+        ), mock.patch(
+            "agent.stage1_runtime.build_grounding_result",
+            side_effect=self._counting_builder,
+        ):
+            result = pipeline.run(
+                "Find the mug near the bench.", client=object()
+            )
+        self.assertEqual(result.camera_id, cam_a)
+        self.assertEqual(pipeline._precise_calls, [cam_a])
+        self.assertEqual(pipeline._ct_calls, [cam_a])
+        self.assertEqual(len(pipeline._builder_calls), 1)
+        self.assertEqual(pipeline.last_trace.camera_top_k, 1)
+
+    def test_k2_recovers_stronger_second_camera(self):
+        os.environ["MARC_CAMERA_TOP_K"] = "2"
+        cam_a, cam_b = "camera_A", "camera_B"
+        # LW: A higher target conf → preliminary rank 1; B weaker.
+        light = [
+            _batch(
+                cam_a,
+                [
+                    self._det(cam_a, "mug", 0.85),
+                    self._det(cam_a, "bench", 0.40, bbox=(200.0, 200.0, 240.0, 240.0)),
+                ],
+            ),
+            _batch(
+                cam_b,
+                [
+                    self._det(cam_b, "mug", 0.55),
+                    self._det(cam_b, "bench", 0.80, bbox=(30.0, 30.0, 80.0, 80.0)),
+                ],
+            ),
+        ]
+        # Precise: A has mismatched geometry (low score); B has relation-friendly pair.
+        precise_by = {
+            cam_a: _batch(
+                cam_a,
+                [
+                    self._det(cam_a, "mug", 0.30, bbox=(200.0, 10.0, 220.0, 30.0)),
+                    self._det(cam_a, "bench", 0.40, bbox=(10.0, 100.0, 50.0, 160.0)),
+                ],
+            ),
+            cam_b: _batch(
+                cam_b,
+                [
+                    self._det(cam_b, "mug", 0.70, bbox=(40.0, 10.0, 60.0, 30.0)),
+                    self._det(cam_b, "bench", 0.90, bbox=(30.0, 30.0, 80.0, 90.0)),
+                ],
+            ),
+        }
+        pipeline = self._pipeline_multi_precise(
+            lightweight=light, precise_by_camera=precise_by
+        )
+        with mock.patch(
+            "agent.stage1_runtime.transform_selected_target",
+            side_effect=self._counting_transform,
+        ), mock.patch(
+            "agent.stage1_runtime.build_grounding_result",
+            side_effect=self._counting_builder,
+        ):
+            result = pipeline.run(
+                "Find the mug on the bench.", client=object()
+            )
+        self.assertEqual(set(pipeline._precise_calls), {cam_a, cam_b})
+        self.assertEqual(result.camera_id, cam_b)
+        self.assertEqual(pipeline._ct_calls, [cam_b])
+        self.assertEqual(len(pipeline._builder_calls), 1)
+        self.assertEqual(pipeline.last_trace.delayed_commit_successes, 2)
+        self.assertGreaterEqual(pipeline.last_trace.timings.delayed_commit_ms, 0.0)
+
+    def test_k2_first_camera_miss_continues(self):
+        os.environ["MARC_CAMERA_TOP_K"] = "2"
+        cam_a, cam_b = "camera_A", "camera_B"
+        light = [
+            _batch(cam_a, [self._det(cam_a, "mug", 0.90)]),
+            _batch(cam_b, [self._det(cam_b, "mug", 0.50)]),
+        ]
+        precise_by = {
+            cam_a: _batch(cam_a, []),  # precise miss
+            cam_b: _batch(cam_b, [self._det(cam_b, "mug", 0.80)]),
+        }
+        pipeline = self._pipeline_multi_precise(
+            lightweight=light, precise_by_camera=precise_by
+        )
+        result = pipeline.run("Find the mug.", client=object())
+        self.assertEqual(result.camera_id, cam_b)
+        self.assertEqual(set(pipeline._precise_calls), {cam_a, cam_b})
+        self.assertEqual(pipeline.last_trace.delayed_commit_evaluated, 2)
+        self.assertEqual(pipeline.last_trace.delayed_commit_successes, 1)
+
+    def test_k2_all_candidates_fail(self):
+        os.environ["MARC_CAMERA_TOP_K"] = "2"
+        cam_a, cam_b = "camera_A", "camera_B"
+        light = [
+            _batch(cam_a, [self._det(cam_a, "mug", 0.90)]),
+            _batch(cam_b, [self._det(cam_b, "mug", 0.80)]),
+        ]
+        precise_by = {
+            cam_a: _batch(cam_a, []),
+            cam_b: _batch(cam_b, []),
+        }
+        pipeline = self._pipeline_multi_precise(
+            lightweight=light, precise_by_camera=precise_by
+        )
+        with self.assertRaises(ResultBuildError) as ctx:
+            pipeline.run("Find the mug.", client=object())
+        self.assertEqual(ctx.exception.which, "target_selection")
+        self.assertEqual(set(pipeline._precise_calls), {cam_a, cam_b})
+
+    def test_evidence_isolation_across_cameras(self):
+        os.environ["MARC_CAMERA_TOP_K"] = "2"
+        cam_a, cam_b = "camera_A", "camera_B"
+        light = [
+            _batch(
+                cam_a,
+                [
+                    self._det(cam_a, "mug", 0.70),
+                    self._det(cam_a, "bench", 0.99),
+                ],
+            ),
+            _batch(
+                cam_b,
+                [self._det(cam_b, "mug", 0.60)],
+            ),
+        ]
+        # Precise A: mug only (landmark must come from A's LW, not B).
+        # Precise B: mug + should not receive A's landmark.
+        precise_by = {
+            cam_a: _batch(cam_a, [self._det(cam_a, "mug", 0.50)]),
+            cam_b: _batch(cam_b, [self._det(cam_b, "mug", 0.55)]),
+        }
+        pipeline = self._pipeline_multi_precise(
+            lightweight=light, precise_by_camera=precise_by
+        )
+        result = pipeline.run(
+            "Find the mug near the bench.", client=object()
+        )
+        # Winner should prefer A because LW landmark preservation enables proximity.
+        self.assertEqual(result.camera_id, cam_a)
+        self.assertIsNotNone(pipeline.last_trace.selected_landmark_label)
+
+    def test_invalid_top_k_falls_back_to_1(self):
+        from agent.stage1_runtime import parse_camera_top_k
+
+        self.assertEqual(parse_camera_top_k(""), 1)
+        self.assertEqual(parse_camera_top_k("0"), 1)
+        self.assertEqual(parse_camera_top_k("-3"), 1)
+        self.assertEqual(parse_camera_top_k("abc"), 1)
+        os.environ["MARC_CAMERA_TOP_K"] = "nope"
+        self.assertEqual(parse_camera_top_k(), 1)
+
+    def test_top_k_clamped_to_available(self):
+        os.environ["MARC_CAMERA_TOP_K"] = "9"
+        cam_a, cam_b = "camera_A", "camera_B"
+        light = [
+            _batch(cam_a, [self._det(cam_a, "mug", 0.90)]),
+            _batch(cam_b, [self._det(cam_b, "mug", 0.40)]),
+        ]
+        precise_by = {
+            cam_a: _batch(cam_a, [self._det(cam_a, "mug", 0.90)]),
+            cam_b: _batch(cam_b, [self._det(cam_b, "mug", 0.40)]),
+        }
+        pipeline = self._pipeline_multi_precise(
+            lightweight=light, precise_by_camera=precise_by
+        )
+        result = pipeline.run("Find the mug.", client=object())
+        self.assertEqual(result.camera_id, cam_a)
+        # Only two valid candidates exist → both evaluated, not nine.
+        self.assertEqual(set(pipeline._precise_calls), {cam_a, cam_b})
+        self.assertEqual(pipeline.last_trace.delayed_commit_evaluated, 2)
 
 
 if __name__ == "__main__":

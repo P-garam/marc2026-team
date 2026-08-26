@@ -343,106 +343,151 @@ class TargetSelector:
         return narrowed
 
     @classmethod
+    def _score_camera_batch(
+        cls,
+        parsed_command: ParsedCommand,
+        batch: DetectionBatch,
+    ) -> Optional[Tuple[float, str]]:
+        """Score one camera batch with the same logic as legacy ``select_camera``.
+
+        Returns ``None`` when the batch has no usable evidence (score stays at
+        the sentinel ``-2000.0``), matching cameras that never became best.
+        """
+        if not batch.detections and not (batch.scene_attributes or {}):
+            return None
+
+        desired_landmark = normalize_label(parsed_command.landmark) if parsed_command.landmark else None
+        target_type = normalize_label(parsed_command.target)
+
+        target_cands = []
+        landmark_cands = []
+        for det in batch.detections:
+            cand_label = normalize_label(det.label)
+            if cand_label == target_type:
+                target_cands.append(det)
+            if desired_landmark and cand_label == desired_landmark:
+                landmark_cands.append(det)
+
+        if not landmark_cands:
+            landmark_cands = [None]
+
+        region_hint = cls._region_hint(parsed_command)
+        scene_score = cls._get_scene_score(parsed_command, batch)
+        has_region_hint = scene_score > 0.0
+
+        batch_highest_score = -2000.0
+        batch_best_reason = ""
+
+        if not target_cands and desired_landmark and landmark_cands and landmark_cands[0] is not None:
+            # 타겟이 Lightweight에서 누락되었지만 랜드마크는 탐지된 경우의 Fallback 스코어 부여
+            # 실제 타겟 탐지 스코어보다는 낮지만, 아무것도 없는(-2000.0) 상태보다는 높게 설정
+            for l_cand in landmark_cands:
+                score = (l_cand.confidence * 100.0) - 1000.0
+                if score > batch_highest_score:
+                    batch_highest_score = score
+                    batch_best_reason = f"Target missing, fallback to landmark '{l_cand.label}' conf({round(l_cand.confidence, 2)})"
+        elif not target_cands and not desired_landmark and has_region_hint:
+            # Target and explicit landmark missing; Vision scene_attributes match region hint.
+            score = (scene_score * 100.0) - 1000.0
+            if score > batch_highest_score:
+                batch_highest_score = score
+                batch_best_reason = (
+                    f"Target missing, fallback to scene_attributes "
+                    f"'{region_hint}' score({round(scene_score, 2)})"
+                )
+        else:
+            for t_cand in target_cands:
+                for l_cand in landmark_cands:
+                    score, reasons = cls.score_pair(t_cand, l_cand, parsed_command, has_region_hint=has_region_hint)
+                    if score > batch_highest_score:
+                        batch_highest_score = score
+                        batch_best_reason = ", ".join(reasons)
+
+        detection_labels = [normalize_label(det.label) for det in batch.detections]
+        logger.debug(
+            "select_camera candidate camera_id=%s labels=%s region_hint=%s "
+            "scene_score=%.4f has_scene_hint=%s score=%.2f reason=%s",
+            batch.camera_id,
+            detection_labels,
+            region_hint,
+            scene_score,
+            has_region_hint,
+            batch_highest_score,
+            batch_best_reason,
+        )
+
+        if batch_highest_score <= -2000.0:
+            return None
+        return batch_highest_score, batch_best_reason
+
+    @classmethod
+    def rank_cameras(
+        cls,
+        parsed_command: ParsedCommand,
+        batches: Sequence[DetectionBatch],
+        limit: Optional[int] = None,
+    ) -> List[CameraSelection]:
+        """Rank valid cameras by the same scores as ``select_camera``.
+
+        Ordering is score descending. Ties keep the first-seen batch order from
+        ``narrow_cameras`` (stable sort), matching legacy top-1 tie bias.
+        Candidates with no usable evidence (sentinel ``-2000``) are omitted.
+        """
+        narrowed_batches = cls.narrow_cameras(parsed_command, batches)
+
+        # (raw_score, CameraSelection) in narrow_cameras iteration order.
+        # Sort by unrounded score so ranking matches legacy select_camera comparisons.
+        scored_rows: List[Tuple[float, CameraSelection]] = []
+        for batch in narrowed_batches:
+            scored = cls._score_camera_batch(parsed_command, batch)
+            if scored is None:
+                continue
+            batch_highest_score, batch_best_reason = scored
+            scored_rows.append(
+                (
+                    batch_highest_score,
+                    CameraSelection(
+                        camera_id=batch.camera_id,
+                        score=round(batch_highest_score, 2),
+                        reason=batch_best_reason,
+                        detection_batch=batch,
+                    ),
+                )
+            )
+
+        # Stable sort: equal raw scores keep first-seen order (legacy tie bias).
+        scored_rows.sort(key=lambda row: row[0], reverse=True)
+        ranked = [selection for _, selection in scored_rows]
+
+        if ranked:
+            best_id = ranked[0].camera_id
+            best_score = ranked[0].score
+            for selection in ranked[1:]:
+                if selection.score == best_score:
+                    logger.debug(
+                        "CameraSelector tie bias: camera_id=%s has same score %.2f as best_camera_id=%s. "
+                        "Keeping %s as deterministic fallback.",
+                        selection.camera_id,
+                        selection.score,
+                        best_id,
+                        best_id,
+                    )
+
+        if limit is None:
+            return ranked
+        if limit <= 0:
+            return []
+        return ranked[:limit]
+
+    @classmethod
     def select_camera(
         cls,
         parsed_command: ParsedCommand,
         batches: Sequence[DetectionBatch]
     ) -> Optional[CameraSelection]:
         """Select the best camera among multiple DetectionBatches."""
-        best_batch = None
-        best_score = -2000.0
-        best_reason = ""
-        best_camera_id = ""
-
-        # 1. Landmark 기반 카메라 후보 축소 (Camera Narrowing)
-        narrowed_batches = cls.narrow_cameras(parsed_command, batches)
-
-        for batch in narrowed_batches:
-            if not batch.detections and not (batch.scene_attributes or {}):
-                continue
-
-            desired_landmark = normalize_label(parsed_command.landmark) if parsed_command.landmark else None
-            target_type = normalize_label(parsed_command.target)
-
-            target_cands = []
-            landmark_cands = []
-            for det in batch.detections:
-                cand_label = normalize_label(det.label)
-                if cand_label == target_type:
-                    target_cands.append(det)
-                if desired_landmark and cand_label == desired_landmark:
-                    landmark_cands.append(det)
-
-            if not landmark_cands:
-                landmark_cands = [None]
-
-            region_hint = cls._region_hint(parsed_command)
-            scene_score = cls._get_scene_score(parsed_command, batch)
-            has_region_hint = scene_score > 0.0
-
-            batch_highest_score = -2000.0
-            batch_best_reason = ""
-
-            if not target_cands and desired_landmark and landmark_cands and landmark_cands[0] is not None:
-                # 타겟이 Lightweight에서 누락되었지만 랜드마크는 탐지된 경우의 Fallback 스코어 부여
-                # 실제 타겟 탐지 스코어보다는 낮지만, 아무것도 없는(-2000.0) 상태보다는 높게 설정
-                for l_cand in landmark_cands:
-                    score = (l_cand.confidence * 100.0) - 1000.0
-                    if score > batch_highest_score:
-                        batch_highest_score = score
-                        batch_best_reason = f"Target missing, fallback to landmark '{l_cand.label}' conf({round(l_cand.confidence, 2)})"
-            elif not target_cands and not desired_landmark and has_region_hint:
-                # Target and explicit landmark missing; Vision scene_attributes match region hint.
-                score = (scene_score * 100.0) - 1000.0
-                if score > batch_highest_score:
-                    batch_highest_score = score
-                    batch_best_reason = (
-                        f"Target missing, fallback to scene_attributes "
-                        f"'{region_hint}' score({round(scene_score, 2)})"
-                    )
-            else:
-                for t_cand in target_cands:
-                    for l_cand in landmark_cands:
-                        score, reasons = cls.score_pair(t_cand, l_cand, parsed_command, has_region_hint=has_region_hint)
-                        if score > batch_highest_score:
-                            batch_highest_score = score
-                            batch_best_reason = ", ".join(reasons)
-
-            detection_labels = [normalize_label(det.label) for det in batch.detections]
-            logger.debug(
-                "select_camera candidate camera_id=%s labels=%s region_hint=%s "
-                "scene_score=%.4f has_scene_hint=%s score=%.2f reason=%s",
-                batch.camera_id,
-                detection_labels,
-                region_hint,
-                scene_score,
-                has_region_hint,
-                batch_highest_score,
-                batch_best_reason,
-            )
-
-            if batch_highest_score > best_score:
-                best_score = batch_highest_score
-                best_batch = batch
-                best_reason = batch_best_reason
-                best_camera_id = batch.camera_id
-            elif batch_highest_score == best_score and batch_highest_score > -2000.0:
-                # Tie bias 로깅: 동일 점수 발생 시 기존대로 첫 번째 카메라가 유지됨을 명시
-                logger.debug(
-                    "CameraSelector tie bias: camera_id=%s has same score %.2f as best_camera_id=%s. "
-                    "Keeping %s as deterministic fallback.",
-                    batch.camera_id, batch_highest_score, best_camera_id, best_camera_id
-                )
-
-        if best_batch is None:
-            return None
-
-        return CameraSelection(
-            camera_id=best_camera_id,
-            score=round(best_score, 2),
-            reason=best_reason,
-            detection_batch=best_batch
-        )
+        ranked = cls.rank_cameras(parsed_command, batches, limit=1)
+        return ranked[0] if ranked else None
 
     @classmethod
     def get_representative_pixel(cls, target: Detection) -> Tuple[float, float]:

@@ -623,6 +623,181 @@ class SceneAttributesConsumerTests(unittest.TestCase):
         self.assertEqual(batch.scene_attributes, {})
 
 
+class TestRankCameras(unittest.TestCase):
+    """Top-K ranking must reuse legacy select_camera scores (no new weights)."""
+
+    def _det(self, camera_id, label, conf, bbox=(10, 10, 50, 50)):
+        return Detection(
+            label=label,
+            confidence=conf,
+            bbox=bbox,
+            camera_id=camera_id,
+        )
+
+    def _batch(self, camera_id, detections, scene_attributes=None):
+        return DetectionBatch(
+            camera_id=camera_id,
+            detections=tuple(detections),
+            scene_attributes=dict(scene_attributes or {}),
+        )
+
+    def test_rank_top1_equals_select_camera(self):
+        parsed = ParsedCommand(
+            raw_command="x",
+            target="mug",
+            landmark="bench",
+            relation="near",
+        )
+        batches = [
+            self._batch(
+                "cam_a",
+                [
+                    self._det("cam_a", "mug", 0.40),
+                    self._det("cam_a", "bench", 0.50),
+                ],
+            ),
+            self._batch(
+                "cam_b",
+                [
+                    self._det("cam_b", "mug", 0.90),
+                    self._det("cam_b", "bench", 0.50),
+                ],
+            ),
+            self._batch("cam_c", [self._det("cam_c", "bench", 0.99)]),
+        ]
+        selected = TargetSelector.select_camera(parsed, batches)
+        ranked = TargetSelector.rank_cameras(parsed, batches)
+        self.assertIsNotNone(selected)
+        self.assertTrue(ranked)
+        self.assertEqual(ranked[0].camera_id, selected.camera_id)
+        self.assertEqual(ranked[0].score, selected.score)
+        self.assertEqual(ranked[0].reason, selected.reason)
+        self.assertEqual(
+            ranked[0].detection_batch.camera_id,
+            selected.detection_batch.camera_id,
+        )
+
+    def test_score_ordering_two_valid_cameras(self):
+        parsed = ParsedCommand(raw_command="x", target="mug")
+        batches = [
+            self._batch("cam_low", [self._det("cam_low", "mug", 0.20)]),
+            self._batch("cam_high", [self._det("cam_high", "mug", 0.80)]),
+        ]
+        ranked = TargetSelector.rank_cameras(parsed, batches)
+        self.assertEqual([c.camera_id for c in ranked], ["cam_high", "cam_low"])
+        self.assertGreater(ranked[0].score, ranked[1].score)
+
+    def test_stable_tie_keeps_first_seen(self):
+        parsed = ParsedCommand(raw_command="x", target="mug")
+        batches = [
+            self._batch("cam_first", [self._det("cam_first", "mug", 0.50)]),
+            self._batch("cam_second", [self._det("cam_second", "mug", 0.50)]),
+        ]
+        selected = TargetSelector.select_camera(parsed, batches)
+        ranked = TargetSelector.rank_cameras(parsed, batches)
+        self.assertEqual(selected.camera_id, "cam_first")
+        self.assertEqual(ranked[0].camera_id, "cam_first")
+        self.assertEqual(ranked[1].camera_id, "cam_second")
+        self.assertEqual(ranked[0].score, ranked[1].score)
+
+    def test_limit_1_and_2(self):
+        parsed = ParsedCommand(raw_command="x", target="mug")
+        batches = [
+            self._batch("cam_a", [self._det("cam_a", "mug", 0.30)]),
+            self._batch("cam_b", [self._det("cam_b", "mug", 0.60)]),
+            self._batch("cam_c", [self._det("cam_c", "mug", 0.90)]),
+        ]
+        self.assertEqual(
+            [c.camera_id for c in TargetSelector.rank_cameras(parsed, batches, limit=1)],
+            ["cam_c"],
+        )
+        self.assertEqual(
+            [c.camera_id for c in TargetSelector.rank_cameras(parsed, batches, limit=2)],
+            ["cam_c", "cam_b"],
+        )
+
+    def test_limit_clamped_by_candidate_count(self):
+        parsed = ParsedCommand(raw_command="x", target="mug")
+        batches = [
+            self._batch("cam_a", [self._det("cam_a", "mug", 0.40)]),
+            self._batch("cam_b", [self._det("cam_b", "mug", 0.70)]),
+        ]
+        ranked = TargetSelector.rank_cameras(parsed, batches, limit=99)
+        self.assertEqual(len(ranked), 2)
+
+    def test_no_valid_candidates_empty(self):
+        parsed = ParsedCommand(raw_command="x", target="mug")
+        batches = [
+            self._batch("cam_empty", []),
+            self._batch("cam_other", [self._det("cam_other", "bench", 0.90)]),
+        ]
+        self.assertEqual(TargetSelector.rank_cameras(parsed, batches), [])
+        self.assertIsNone(TargetSelector.select_camera(parsed, batches))
+
+    def test_landmark_fallback_ranking_preserved(self):
+        parsed = ParsedCommand(
+            raw_command="x",
+            target="mug",
+            landmark="bench",
+            relation="near",
+        )
+        batches = [
+            self._batch("cam_empty", []),
+            self._batch("cam_lm", [self._det("cam_lm", "bench", 0.80)]),
+        ]
+        ranked = TargetSelector.rank_cameras(parsed, batches)
+        self.assertEqual(len(ranked), 1)
+        self.assertEqual(ranked[0].camera_id, "cam_lm")
+        self.assertIn("fallback to landmark", ranked[0].reason)
+        selected = TargetSelector.select_camera(parsed, batches)
+        self.assertEqual(selected.camera_id, ranked[0].camera_id)
+
+    def test_scene_attributes_ranking_preserved(self):
+        parsed = ParsedCommand(
+            raw_command="x",
+            target="mug",
+            attributes={"area": "parking_lot"},
+        )
+        batches = [
+            self._batch("cam_empty", []),
+            self._batch(
+                "cam_scene",
+                [],
+                scene_attributes={"parking_lot": 0.82},
+            ),
+        ]
+        ranked = TargetSelector.rank_cameras(parsed, batches)
+        self.assertEqual(ranked[0].camera_id, "cam_scene")
+        self.assertIn("scene_attributes", ranked[0].reason)
+
+    def test_on_near_relation_regression(self):
+        for relation in ("on", "near"):
+            parsed = ParsedCommand(
+                raw_command="x",
+                target="mug",
+                landmark="bench",
+                relation=relation,
+            )
+            good = self._batch(
+                "cam_good",
+                [
+                    self._det("cam_good", "mug", 0.50, bbox=(40, 10, 60, 30)),
+                    self._det("cam_good", "bench", 0.70, bbox=(30, 30, 70, 80)),
+                ],
+            )
+            weak = self._batch(
+                "cam_weak",
+                [
+                    self._det("cam_weak", "mug", 0.50, bbox=(200, 200, 220, 220)),
+                    self._det("cam_weak", "bench", 0.70, bbox=(30, 30, 70, 80)),
+                ],
+            )
+            ranked = TargetSelector.rank_cameras(parsed, [weak, good])
+            selected = TargetSelector.select_camera(parsed, [weak, good])
+            self.assertEqual(ranked[0].camera_id, selected.camera_id)
+            self.assertEqual(ranked[0].score, selected.score)
+
+
 if __name__ == "__main__":
     unittest.main()
 

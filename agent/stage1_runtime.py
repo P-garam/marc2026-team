@@ -9,9 +9,10 @@ exercise the same control flow with fixtures.
 from __future__ import annotations
 
 import logging
+import os
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, List, Optional, Sequence
+from typing import Any, Callable, List, Optional, Sequence, Tuple
 
 from marc_sdk.types import GroundingResult, Mission
 
@@ -24,7 +25,13 @@ from agent.coordinate_transformer import (
     transform_selected_target,
 )
 from agent.result_builder import ResultBuildError, build_grounding_result
-from agent.schemas import Detection, DetectionBatch, ParsedCommand, normalize_label
+from agent.schemas import (
+    Detection,
+    DetectionBatch,
+    ParsedCommand,
+    SelectedTarget,
+    normalize_label,
+)
 from agent.target_selector.selector import CameraSelection, TargetSelector
 from agent.vision_detector import (
     RGBFrame,
@@ -40,6 +47,28 @@ logger = logging.getLogger(__name__)
 
 # Upper bound on landmark-ROI inference calls during camera recovery (not target-specific).
 _MAX_TARGET_ROI_LANDMARK_SOURCES = 8
+_CAMERA_TOP_K_ENV = "MARC_CAMERA_TOP_K"
+
+
+def parse_camera_top_k(raw: Optional[str] = None) -> int:
+    """Parse ``MARC_CAMERA_TOP_K``; invalid / empty / <=0 → safe default 1."""
+    if raw is None:
+        raw = os.environ.get(_CAMERA_TOP_K_ENV)
+    if raw is None:
+        return 1
+    text = str(raw).strip()
+    if not text:
+        logger.warning("%s empty; falling back to 1", _CAMERA_TOP_K_ENV)
+        return 1
+    try:
+        value = int(text)
+    except ValueError:
+        logger.warning("%s=%r invalid; falling back to 1", _CAMERA_TOP_K_ENV, raw)
+        return 1
+    if value <= 0:
+        logger.warning("%s=%r <=0; falling back to 1", _CAMERA_TOP_K_ENV, raw)
+        return 1
+    return value
 
 
 @dataclass
@@ -56,6 +85,7 @@ class Stage1Timings:
     target_roi_rescue_ms: float = 0.0
     precise_ms: float = 0.0
     select_target_ms: float = 0.0
+    delayed_commit_ms: float = 0.0
     ct_ms: float = 0.0
     builder_ms: float = 0.0
     total_ms: float = 0.0
@@ -73,6 +103,9 @@ class Stage1RunTrace:
     parsed_relation: Optional[str] = None
     lightweight_camera_count: int = 0
     selected_camera_id: Optional[str] = None
+    camera_top_k: int = 1
+    delayed_commit_evaluated: int = 0
+    delayed_commit_successes: int = 0
     precise_detection_count: int = 0
     selected_target_label: Optional[str] = None
     selected_landmark_label: Optional[str] = None
@@ -105,6 +138,17 @@ class Stage1RunTrace:
     timings: Stage1Timings = field(default_factory=Stage1Timings)
     failure: Optional[str] = None
     result: Optional[GroundingResult] = None
+
+
+@dataclass
+class _CameraEvalOutcome:
+    """One shortlisted-camera evaluation (visible-target path only)."""
+
+    camera_selection: CameraSelection
+    preliminary_rank: int
+    selected: Optional[SelectedTarget]
+    precise_batch: Optional[DetectionBatch]
+    soft_failure: Optional[str] = None
 
 
 FrameProvider = Callable[[Any], Sequence[RGBFrame]]
@@ -1156,6 +1200,209 @@ class Stage1RuntimePipeline:
                 seen.add(rescue_batch.camera_id)
         return ordered
 
+
+    def _evaluate_selected_camera(
+        self,
+        client: Any,
+        parsed: ParsedCommand,
+        camera_selection: CameraSelection,
+        trace: Stage1RunTrace,
+        timings: Stage1Timings,
+        *,
+        raise_on_target_miss: bool,
+        preliminary_rank: int = 1,
+    ) -> Tuple[Optional[SelectedTarget], Optional[DetectionBatch]]:
+        """Run precise + selected-camera rescue/preservation + select_target.
+
+        When ``raise_on_target_miss`` is False, a normal target miss returns
+        ``(None, None)`` instead of raising so Top-K evaluation can continue.
+        ``camera_id`` contract errors always raise.
+        """
+        t_precise = time.perf_counter()
+        precise_frame = self._precise_frame_provider(client, camera_selection.camera_id)
+        precise_batch = self._run_precise(precise_frame)
+        precise_ms = (time.perf_counter() - t_precise) * 1000.0
+        timings.precise_ms += precise_ms
+        if precise_batch.camera_id != camera_selection.camera_id:
+            raise ResultBuildError(
+                "precise batch camera_id does not match CameraSelection: "
+                f"{precise_batch.camera_id!r} != {camera_selection.camera_id!r}",
+                which="camera_id",
+            )
+        trace.precise_detection_count = len(precise_batch.detections)
+        logger.info(
+            "precise camera_id=%s detections=%d",
+            precise_batch.camera_id,
+            len(precise_batch.detections),
+        )
+
+        t = time.perf_counter()
+        selected = TargetSelector.select_target(parsed, precise_batch)
+        timings.select_target_ms += (time.perf_counter() - t) * 1000.0
+
+        target_preservation_added = 0
+        target_rescue_added = 0
+        if selected is None and trace.used_target_roi_rescue:
+            precise_batch, target_preservation_added = (
+                self._append_selected_camera_target(
+                    precise_batch,
+                    camera_selection,
+                    parsed,
+                )
+            )
+            if target_preservation_added:
+                trace.precise_detection_count = len(precise_batch.detections)
+                trace.used_preserved_camera_target = True
+                trace.preserved_camera_target_count = target_preservation_added
+                t = time.perf_counter()
+                selected = TargetSelector.select_target(parsed, precise_batch)
+                timings.select_target_ms += (time.perf_counter() - t) * 1000.0
+
+        if selected is None:
+            precise_batch, target_rescue_added = self._try_targeted_target_rescue(
+                precise_batch,
+                precise_frame,
+                parsed,
+                trace,
+                timings,
+            )
+            if target_rescue_added:
+                trace.precise_detection_count = len(precise_batch.detections)
+
+        logger.info(
+            "precise detail camera=%s detections=%s",
+            precise_batch.camera_id,
+            _detection_detail(precise_batch),
+        )
+
+        precise_batch, landmark_added = self._append_selected_lightweight_landmark(
+            precise_batch,
+            camera_selection,
+            parsed,
+        )
+        if landmark_added:
+            trace.precise_detection_count = len(precise_batch.detections)
+
+        precise_batch, landmark_rescue_added = self._try_targeted_landmark_rescue(
+            precise_batch,
+            precise_frame,
+            parsed,
+            trace,
+            timings,
+        )
+        if landmark_rescue_added:
+            trace.precise_detection_count = len(precise_batch.detections)
+
+        if (
+            selected is None
+            or target_rescue_added
+            or landmark_added
+            or landmark_rescue_added
+        ):
+            t = time.perf_counter()
+            selected = TargetSelector.select_target(parsed, precise_batch)
+            timings.select_target_ms += (time.perf_counter() - t) * 1000.0
+
+        if selected is None:
+            logger.info(
+                "[CameraEval] camera_id=%s rank=%d outcome=miss "
+                "selected_target=false precise_ms=%.1f",
+                camera_selection.camera_id,
+                preliminary_rank,
+                precise_ms,
+            )
+            if raise_on_target_miss:
+                raise ResultBuildError(
+                    "select_target returned no SelectedTarget",
+                    which="target_selection",
+                )
+            return None, None
+
+        trace.selected_target_label = selected.detection.label
+        trace.selected_landmark_label = (
+            selected.landmark_detection.label
+            if selected.landmark_detection is not None
+            else None
+        )
+        trace.representative_pixel = selected.representative_pixel
+        logger.info(
+            "select_target label=%s landmark_label=%s pixel=%s score=%s "
+            "target_rescue_calls=%d used_target_rescue=%s "
+            "mug_rescue_calls=%d used_mug_rescue=%s "
+            "landmark_rescue_calls=%d used_landmark_rescue=%s",
+            selected.detection.label,
+            trace.selected_landmark_label,
+            selected.representative_pixel,
+            selected.selection_score,
+            trace.target_rescue_calls,
+            trace.used_target_rescue,
+            trace.mug_rescue_calls,
+            trace.used_mug_rescue,
+            trace.landmark_rescue_calls,
+            trace.used_landmark_rescue,
+        )
+        logger.info(
+            "[CameraEval] camera_id=%s rank=%d outcome=success "
+            "selection_score=%s match_reason=%s precise_ms=%.1f",
+            camera_selection.camera_id,
+            preliminary_rank,
+            selected.selection_score,
+            selected.match_reason,
+            precise_ms,
+        )
+        return selected, precise_batch
+
+    def _finalize_grounding(
+        self,
+        client: Any,
+        parsed: ParsedCommand,
+        camera_selection: CameraSelection,
+        selected: SelectedTarget,
+        precise_batch: DetectionBatch,
+        trace: Stage1RunTrace,
+        timings: Stage1Timings,
+    ) -> GroundingResult:
+        """Run CT + Builder for the final committed camera only."""
+        t = time.perf_counter()
+        intrinsics = self._intrinsics_provider(client, camera_selection.camera_id)
+        coords = transform_selected_target(
+            selected,
+            precise_batch,
+            intrinsics,
+            self._pose_provider,
+        )
+        timings.ct_ms = (time.perf_counter() - t) * 1000.0
+        target_coord = coords.target_coord_for_submission()
+        anchor_coord = coords.anchor_coord_for_submission()
+        trace.target_source = coords.target_submission.source.value
+        trace.anchor_source = coords.anchor_submission.source.value
+        trace.target_is_fallback = coords.target_submission.is_fallback
+        trace.anchor_is_fallback = coords.anchor_submission.is_fallback
+        trace.target_coord = target_coord
+        trace.anchor_coord = anchor_coord
+        logger.info(
+            "ct target_source=%s target_fallback=%s target_coord=%s "
+            "anchor_source=%s anchor_fallback=%s anchor_coord=%s",
+            trace.target_source,
+            trace.target_is_fallback,
+            target_coord,
+            trace.anchor_source,
+            trace.anchor_is_fallback,
+            anchor_coord,
+        )
+
+        t = time.perf_counter()
+        result = build_grounding_result(
+            parsed,
+            selected,
+            coords,
+            precise_batch=precise_batch,
+            camera_selection_id=camera_selection.camera_id,
+        )
+        timings.builder_ms = (time.perf_counter() - t) * 1000.0
+        return result
+
+
     def run(
         self,
         command: str,
@@ -1447,121 +1694,197 @@ class Stage1RuntimePipeline:
                         timings.target_camera_rescue_ms,
                     )
 
-        if camera_selection is None:
+
+        top_k = parse_camera_top_k()
+        trace.camera_top_k = top_k
+
+        t_rank = time.perf_counter()
+        shortlist = TargetSelector.rank_cameras(
+            parsed, lightweight_batches, limit=top_k
+        )
+        timings.select_camera_ms += (time.perf_counter() - t_rank) * 1000.0
+
+        if not shortlist:
             raise ResultBuildError(
                 "select_camera returned no CameraSelection",
                 which="camera_selection",
             )
-        trace.selected_camera_id = camera_selection.camera_id
-        logger.info(
-            "select_camera camera_id=%s score=%s reason=%s "
-            "mug_fresh_frame_calls=%d mug_refreshed_lightweight_calls=%d "
-            "target_camera_rescue_calls=%d used_target_camera_rescue=%s "
-            "mug_camera_rescue_calls=%d used_mug_camera_rescue=%s",
-            camera_selection.camera_id,
-            camera_selection.score,
-            camera_selection.reason,
-            trace.mug_fresh_frame_calls,
-            trace.mug_refreshed_lightweight_calls,
-            trace.target_camera_rescue_calls,
-            trace.used_target_camera_rescue,
-            trace.mug_camera_rescue_calls,
-            trace.used_mug_camera_rescue,
-        )
-
-        # Precise Vision must re-run on the selected camera — do not reuse lightweight batch.
-        t = time.perf_counter()
-        precise_frame = self._precise_frame_provider(client, camera_selection.camera_id)
-        precise_batch = self._run_precise(precise_frame)
-        timings.precise_ms = (time.perf_counter() - t) * 1000.0
-        if precise_batch.camera_id != camera_selection.camera_id:
-            raise ResultBuildError(
-                "precise batch camera_id does not match CameraSelection: "
-                f"{precise_batch.camera_id!r} != {camera_selection.camera_id!r}",
-                which="camera_id",
+        if top_k > len(shortlist):
+            logger.debug(
+                "MARC_CAMERA_TOP_K=%d clamped to available candidates=%d",
+                top_k,
+                len(shortlist),
             )
-        trace.precise_detection_count = len(precise_batch.detections)
-        logger.info(
-            "precise camera_id=%s detections=%d",
-            precise_batch.camera_id,
-            len(precise_batch.detections),
-        )
 
-        t = time.perf_counter()
-        selected = TargetSelector.select_target(parsed, precise_batch)
-        timings.select_target_ms = (time.perf_counter() - t) * 1000.0
-
-        target_preservation_added = 0
-        target_rescue_added = 0
-        if selected is None and trace.used_target_roi_rescue:
-            precise_batch, target_preservation_added = (
-                self._append_selected_camera_target(
-                    precise_batch,
-                    camera_selection,
-                    parsed,
-                )
+        for rank_idx, candidate in enumerate(shortlist, start=1):
+            logger.info(
+                "[CameraRank] camera_id=%s preliminary_score=%s rank=%d reason=%s",
+                candidate.camera_id,
+                candidate.score,
+                rank_idx,
+                candidate.reason,
             )
-            if target_preservation_added:
-                trace.precise_detection_count = len(precise_batch.detections)
-                trace.used_preserved_camera_target = True
-                trace.preserved_camera_target_count = target_preservation_added
-                t = time.perf_counter()
-                selected = TargetSelector.select_target(parsed, precise_batch)
-                timings.select_target_ms += (time.perf_counter() - t) * 1000.0
 
-        if selected is None:
-            precise_batch, target_rescue_added = self._try_targeted_target_rescue(
-                precise_batch,
-                precise_frame,
+        # K=1 (default): preserve legacy single-camera commitment path.
+        if top_k == 1 or len(shortlist) == 1:
+            camera_selection = shortlist[0]
+            trace.selected_camera_id = camera_selection.camera_id
+            logger.info(
+                "select_camera camera_id=%s score=%s reason=%s "
+                "mug_fresh_frame_calls=%d mug_refreshed_lightweight_calls=%d "
+                "target_camera_rescue_calls=%d used_target_camera_rescue=%s "
+                "mug_camera_rescue_calls=%d used_mug_camera_rescue=%s",
+                camera_selection.camera_id,
+                camera_selection.score,
+                camera_selection.reason,
+                trace.mug_fresh_frame_calls,
+                trace.mug_refreshed_lightweight_calls,
+                trace.target_camera_rescue_calls,
+                trace.used_target_camera_rescue,
+                trace.mug_camera_rescue_calls,
+                trace.used_mug_camera_rescue,
+            )
+            selected, precise_batch = self._evaluate_selected_camera(
+                client,
                 parsed,
+                camera_selection,
+                trace,
+                timings,
+                raise_on_target_miss=True,
+                preliminary_rank=1,
+            )
+            assert selected is not None and precise_batch is not None
+            return self._finalize_grounding(
+                client,
+                parsed,
+                camera_selection,
+                selected,
+                precise_batch,
                 trace,
                 timings,
             )
-            if target_rescue_added:
-                trace.precise_detection_count = len(precise_batch.detections)
 
-        logger.info(
-            "precise detail camera=%s detections=%s",
-            precise_batch.camera_id,
-            _detection_detail(precise_batch),
-        )
+        # K>1: delayed commitment — evaluate shortlist, then pick by select_target score.
+        t_delayed = time.perf_counter()
+        outcomes: List[_CameraEvalOutcome] = []
+        for rank_idx, candidate in enumerate(shortlist, start=1):
+            saved_target_rescue_calls = trace.target_rescue_calls
+            saved_landmark_rescue_calls = trace.landmark_rescue_calls
+            saved_used_target_rescue = trace.used_target_rescue
+            saved_used_landmark_rescue = trace.used_landmark_rescue
+            saved_used_preserved = trace.used_preserved_camera_target
+            saved_preserved_count = trace.preserved_camera_target_count
+            # Allow one-shot per-camera rescues without letting earlier cams consume them.
+            trace.target_rescue_calls = 0
+            trace.landmark_rescue_calls = 0
+            trace.used_target_rescue = False
+            trace.used_landmark_rescue = False
 
-        # Preserve CameraSelection LW landmark when Precise(+rescue) lost it.
-        # Uses camera_selection.detection_batch (exact select_camera evidence).
-        precise_batch, landmark_added = self._append_selected_lightweight_landmark(
-            precise_batch,
-            camera_selection,
-            parsed,
-        )
-        if landmark_added:
-            trace.precise_detection_count = len(precise_batch.detections)
+            try:
+                selected_i, precise_i = self._evaluate_selected_camera(
+                    client,
+                    parsed,
+                    candidate,
+                    trace,
+                    timings,
+                    raise_on_target_miss=False,
+                    preliminary_rank=rank_idx,
+                )
+            except ResultBuildError as exc:
+                if getattr(exc, "which", None) == "camera_id":
+                    raise
+                logger.info(
+                    "[CameraEval] camera_id=%s rank=%d soft_failure=%s",
+                    candidate.camera_id,
+                    rank_idx,
+                    exc,
+                )
+                selected_i, precise_i = None, None
+                outcomes.append(
+                    _CameraEvalOutcome(
+                        camera_selection=candidate,
+                        preliminary_rank=rank_idx,
+                        selected=None,
+                        precise_batch=None,
+                        soft_failure=str(exc),
+                    )
+                )
+            finally:
+                trace.target_rescue_calls = (
+                    saved_target_rescue_calls + trace.target_rescue_calls
+                )
+                trace.landmark_rescue_calls = (
+                    saved_landmark_rescue_calls + trace.landmark_rescue_calls
+                )
+                trace.used_target_rescue = (
+                    saved_used_target_rescue or trace.used_target_rescue
+                )
+                trace.used_landmark_rescue = (
+                    saved_used_landmark_rescue or trace.used_landmark_rescue
+                )
+                if not (
+                    trace.used_preserved_camera_target
+                    and trace.preserved_camera_target_count
+                ):
+                    if saved_used_preserved:
+                        trace.used_preserved_camera_target = saved_used_preserved
+                        trace.preserved_camera_target_count = saved_preserved_count
+                self._sync_mug_trace_aliases(trace, parsed)
 
-        precise_batch, landmark_rescue_added = self._try_targeted_landmark_rescue(
-            precise_batch,
-            precise_frame,
-            parsed,
-            trace,
-            timings,
-        )
-        if landmark_rescue_added:
-            trace.precise_detection_count = len(precise_batch.detections)
+            if selected_i is not None and precise_i is not None:
+                outcomes.append(
+                    _CameraEvalOutcome(
+                        camera_selection=candidate,
+                        preliminary_rank=rank_idx,
+                        selected=selected_i,
+                        precise_batch=precise_i,
+                    )
+                )
+            elif not any(
+                o.camera_selection.camera_id == candidate.camera_id for o in outcomes
+            ):
+                outcomes.append(
+                    _CameraEvalOutcome(
+                        camera_selection=candidate,
+                        preliminary_rank=rank_idx,
+                        selected=None,
+                        precise_batch=None,
+                        soft_failure="select_target returned no SelectedTarget",
+                    )
+                )
 
-        # Final select_target after optional rescue merge and/or landmark fallback.
-        if (
-            selected is None
-            or target_rescue_added
-            or landmark_added
-            or landmark_rescue_added
-        ):
-            t = time.perf_counter()
-            selected = TargetSelector.select_target(parsed, precise_batch)
-            timings.select_target_ms += (time.perf_counter() - t) * 1000.0
+        timings.delayed_commit_ms = (time.perf_counter() - t_delayed) * 1000.0
+        successes = [
+            o
+            for o in outcomes
+            if o.selected is not None and o.precise_batch is not None
+        ]
+        trace.delayed_commit_evaluated = len(outcomes)
+        trace.delayed_commit_successes = len(successes)
 
-        if selected is None:
+        if not successes:
             raise ResultBuildError(
                 "select_target returned no SelectedTarget",
                 which="target_selection",
             )
+
+        successes.sort(
+            key=lambda o: (
+                -(
+                    o.selected.selection_score
+                    if o.selected is not None
+                    else float("-inf")
+                ),
+                o.preliminary_rank,
+            )
+        )
+        winner = successes[0]
+        camera_selection = winner.camera_selection
+        selected = winner.selected
+        precise_batch = winner.precise_batch
+        assert selected is not None and precise_batch is not None
+
+        trace.selected_camera_id = camera_selection.camera_id
         trace.selected_target_label = selected.detection.label
         trace.selected_landmark_label = (
             selected.landmark_detection.label
@@ -1569,61 +1892,30 @@ class Stage1RuntimePipeline:
             else None
         )
         trace.representative_pixel = selected.representative_pixel
+        trace.precise_detection_count = len(precise_batch.detections)
+
         logger.info(
-            "select_target label=%s landmark_label=%s pixel=%s score=%s "
-            "target_rescue_calls=%d used_target_rescue=%s "
-            "mug_rescue_calls=%d used_mug_rescue=%s "
-            "landmark_rescue_calls=%d used_landmark_rescue=%s",
-            selected.detection.label,
-            trace.selected_landmark_label,
-            selected.representative_pixel,
+            "[DelayedCommit] K=%d evaluated=%d successes=%d "
+            "final_camera_id=%s final_selection_score=%s preliminary_rank=%d "
+            "delayed_commit_ms=%.1f",
+            top_k,
+            trace.delayed_commit_evaluated,
+            trace.delayed_commit_successes,
+            camera_selection.camera_id,
             selected.selection_score,
-            trace.target_rescue_calls,
-            trace.used_target_rescue,
-            trace.mug_rescue_calls,
-            trace.used_mug_rescue,
-            trace.landmark_rescue_calls,
-            trace.used_landmark_rescue,
+            winner.preliminary_rank,
+            timings.delayed_commit_ms,
         )
 
-        t = time.perf_counter()
-        intrinsics = self._intrinsics_provider(client, camera_selection.camera_id)
-        coords = transform_selected_target(
+        return self._finalize_grounding(
+            client,
+            parsed,
+            camera_selection,
             selected,
             precise_batch,
-            intrinsics,
-            self._pose_provider,
+            trace,
+            timings,
         )
-        timings.ct_ms = (time.perf_counter() - t) * 1000.0
-        target_coord = coords.target_coord_for_submission()
-        anchor_coord = coords.anchor_coord_for_submission()
-        trace.target_source = coords.target_submission.source.value
-        trace.anchor_source = coords.anchor_submission.source.value
-        trace.target_is_fallback = coords.target_submission.is_fallback
-        trace.anchor_is_fallback = coords.anchor_submission.is_fallback
-        trace.target_coord = target_coord
-        trace.anchor_coord = anchor_coord
-        logger.info(
-            "ct target_source=%s target_fallback=%s target_coord=%s "
-            "anchor_source=%s anchor_fallback=%s anchor_coord=%s",
-            trace.target_source,
-            trace.target_is_fallback,
-            target_coord,
-            trace.anchor_source,
-            trace.anchor_is_fallback,
-            anchor_coord,
-        )
-
-        t = time.perf_counter()
-        result = build_grounding_result(
-            parsed,
-            selected,
-            coords,
-            precise_batch=precise_batch,
-            camera_selection_id=camera_selection.camera_id,
-        )
-        timings.builder_ms = (time.perf_counter() - t) * 1000.0
-        return result
 
     def _log_success(self, trace: Stage1RunTrace) -> None:
         result = trace.result
