@@ -21,6 +21,15 @@ from .rescue import (
     target_rescue_preset,
     target_roi_rescue_preset,
 )
+from .scene_attributes import (
+    MOBILECLIP2_S0_SHA256,
+    OpenClipSceneEncoder,
+    SceneAttributeProducer,
+    SceneAttributeResult,
+    merge_scene_attributes,
+    scene_attributes_enabled,
+    usable_region_hint,
+)
 from .tiling import RegionSearchConfig, TiledInferenceConfig
 from .evaluation import (
     CameraLatencySummary,
@@ -62,7 +71,11 @@ __all__ = [
     "target_roi_rescue_preset",
     "RGBFrame",
     "ROSImageAdapter",
+    "MOBILECLIP2_S0_SHA256",
+    "OpenClipSceneEncoder",
     "RegionSearchConfig",
+    "SceneAttributeProducer",
+    "SceneAttributeResult",
     "TiledInferenceConfig",
     "VisionDetection",
     "VisionDetectionBatch",
@@ -70,4 +83,7 @@ __all__ = [
     "bbox_iou",
     "evaluate_detections",
     "measure_latency",
+    "merge_scene_attributes",
+    "scene_attributes_enabled",
+    "usable_region_hint",
 ]

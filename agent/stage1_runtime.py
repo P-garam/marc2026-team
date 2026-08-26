@@ -36,12 +36,17 @@ from agent.target_selector.selector import CameraSelection, TargetSelector
 from agent.vision_detector import (
     RGBFrame,
     ROSImageAdapter,
+    SceneAttributeProducer,
     YOLOEVisionDetector,
     landmark_rescue_preset,
+    merge_scene_attributes,
+    scene_attributes_enabled,
     target_rescue_preset,
     target_roi_rescue_preset,
+    usable_region_hint,
 )
 from agent.vision_detector.rescue import ROIRescuePreset
+from agent.vision_detector.scene_attributes import SceneAttributeResult
 
 logger = logging.getLogger(__name__)
 
@@ -85,6 +90,7 @@ class Stage1Timings:
     target_roi_rescue_ms: float = 0.0
     precise_ms: float = 0.0
     select_target_ms: float = 0.0
+    scene_attributes_ms: float = 0.0
     delayed_commit_ms: float = 0.0
     ct_ms: float = 0.0
     builder_ms: float = 0.0
@@ -104,6 +110,9 @@ class Stage1RunTrace:
     lightweight_camera_count: int = 0
     selected_camera_id: Optional[str] = None
     camera_top_k: int = 1
+    scene_attributes_enabled: bool = False
+    scene_region_hint: Optional[str] = None
+    scene_camera_count: int = 0
     delayed_commit_evaluated: int = 0
     delayed_commit_successes: int = 0
     precise_detection_count: int = 0
@@ -162,6 +171,7 @@ LandmarkRescueVisionFn = Callable[[RGBFrame], DetectionBatch]
 TargetRescueVisionFn = Callable[[RGBFrame], DetectionBatch]
 TargetCameraRescueVisionFn = Callable[[Sequence[RGBFrame]], Sequence[DetectionBatch]]
 TargetRoiRescueVisionFn = Callable[[RGBFrame, Sequence[float]], DetectionBatch]
+SceneProducerFn = Callable[[Sequence[RGBFrame], str], SceneAttributeResult]
 
 
 def _detection_detail(batch: DetectionBatch) -> list[tuple[str, str, float]]:
@@ -306,6 +316,7 @@ class Stage1RuntimePipeline:
         target_rescue_vision: Optional[TargetRescueVisionFn] = None,
         target_camera_rescue_vision: Optional[TargetCameraRescueVisionFn] = None,
         target_roi_rescue_vision: Optional[TargetRoiRescueVisionFn] = None,
+        scene_producer: Optional[SceneAttributeProducer | SceneProducerFn] = None,
     ) -> None:
         self._detector = detector
         self._pose_provider = pose_provider
@@ -322,6 +333,7 @@ class Stage1RuntimePipeline:
         self._target_rescue_vision = target_rescue_vision
         self._target_camera_rescue_vision = target_camera_rescue_vision
         self._target_roi_rescue_vision = target_roi_rescue_vision
+        self._scene_producer = scene_producer
         self.last_trace: Optional[Stage1RunTrace] = None
 
     @staticmethod
@@ -354,6 +366,112 @@ class Stage1RuntimePipeline:
             detector=detector or YOLOEVisionDetector(),
             pose_provider=provider,
         )
+
+
+    def _region_hint_from_parsed(self, parsed: ParsedCommand) -> Optional[str]:
+        attributes = parsed.attributes or {}
+        return usable_region_hint(
+            None if attributes.get("area") is None else str(attributes.get("area"))
+        )
+
+    def _run_scene_producer(
+        self, frames: Sequence[RGBFrame], region_hint: str
+    ) -> SceneAttributeResult:
+        producer = self._scene_producer
+        if producer is None:
+            producer = SceneAttributeProducer()
+            self._scene_producer = producer
+        if isinstance(producer, SceneAttributeProducer):
+            return producer.score_frames(frames, region_hint)
+        return producer(frames, region_hint)
+
+    def _apply_scene_attributes(
+        self,
+        parsed: ParsedCommand,
+        frames: Sequence[RGBFrame],
+        batches: Sequence[DetectionBatch],
+        trace: Stage1RunTrace,
+        timings: Stage1Timings,
+    ) -> list[DetectionBatch]:
+        """Fill DetectionBatch.scene_attributes when the opt-in flag is on.
+
+        Failures are non-fatal: empty attributes and continue with YOLOE path.
+        """
+        enabled = scene_attributes_enabled()
+        trace.scene_attributes_enabled = enabled
+        hint = self._region_hint_from_parsed(parsed)
+        trace.scene_region_hint = hint
+        if not enabled or hint is None:
+            return [
+                DetectionBatch(
+                    camera_id=batch.camera_id,
+                    image_width=batch.image_width,
+                    image_height=batch.image_height,
+                    detections=batch.detections,
+                    scene_attributes={},
+                )
+                for batch in batches
+            ]
+
+        try:
+            t0 = time.perf_counter()
+            result = self._run_scene_producer(frames, hint)
+            elapsed = (time.perf_counter() - t0) * 1000.0
+            timings.scene_attributes_ms += elapsed
+            attrs = result.attributes_by_camera()
+            merged = merge_scene_attributes(batches, attrs)
+            trace.scene_camera_count = len(result.scores)
+            for row in result.scores:
+                logger.info(
+                    "[SceneAttributes] region_hint=%s camera_id=%s "
+                    "raw_similarity=%.6f normalized_score=%.6f "
+                    "(diagnostic_not_probability) rank=%d latency_ms=%.1f",
+                    result.region_hint,
+                    row.camera_id,
+                    row.raw_similarity,
+                    row.normalized_score,
+                    row.rank,
+                    row.latency_ms,
+                )
+            top1 = result.scores[0] if result.scores else None
+            top2 = result.scores[1] if len(result.scores) > 1 else None
+            margin = (
+                None
+                if top1 is None or top2 is None
+                else top1.raw_similarity - top2.raw_similarity
+            )
+            logger.info(
+                "[SceneSummary] region_hint=%s camera_count=%d "
+                "top1_camera=%s top1_raw=%s top2_camera=%s margin=%s "
+                "total_latency_ms=%.1f "
+                "normalized_is_not_probability=1",
+                result.region_hint,
+                len(result.scores),
+                None if top1 is None else top1.camera_id,
+                None if top1 is None else round(top1.raw_similarity, 6),
+                None if top2 is None else top2.camera_id,
+                None if margin is None else round(margin, 6),
+                result.total_latency_ms,
+            )
+            return merged
+        except Exception as exc:
+            logger.warning(
+                "scene attributes producer failed region_hint=%s reason=%s; "
+                "continuing without scene evidence",
+                hint,
+                exc,
+                exc_info=True,
+            )
+            return [
+                DetectionBatch(
+                    camera_id=batch.camera_id,
+                    image_width=batch.image_width,
+                    image_height=batch.image_height,
+                    detections=batch.detections,
+                    scene_attributes={},
+                )
+                for batch in batches
+            ]
 
     def _ensure_detector(self) -> YOLOEVisionDetector:
         if self._detector is None:
@@ -711,6 +829,8 @@ class Stage1RuntimePipeline:
             image_width=primary.image_width,
             image_height=primary.image_height,
             detections=tuple(primary.detections) + tuple(secondary.detections),
+            # Preserve lightweight scene evidence across rescue merges.
+            scene_attributes=dict(primary.scene_attributes or {}),
         )
 
     @staticmethod
@@ -1497,6 +1617,10 @@ class Stage1RuntimePipeline:
                 _detection_detail(batch),
             )
 
+        lightweight_batches = self._apply_scene_attributes(
+            parsed, frames, lightweight_batches, trace, timings
+        )
+
         t = time.perf_counter()
         camera_selection = TargetSelector.select_camera(parsed, lightweight_batches)
         timings.select_camera_ms = (time.perf_counter() - t) * 1000.0
@@ -1539,6 +1663,9 @@ class Stage1RuntimePipeline:
                 )
 
             lightweight_batches = list(refreshed_batches)
+            lightweight_batches = self._apply_scene_attributes(
+                parsed, refreshed_frames, lightweight_batches, trace, timings
+            )
             t = time.perf_counter()
             camera_selection = TargetSelector.select_camera(parsed, lightweight_batches)
             timings.select_camera_ms += (time.perf_counter() - t) * 1000.0
