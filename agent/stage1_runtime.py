@@ -58,6 +58,9 @@ logger = logging.getLogger(__name__)
 # Upper bound on landmark-ROI inference calls during camera recovery (not target-specific).
 _MAX_TARGET_ROI_LANDMARK_SOURCES = 8
 _CAMERA_TOP_K_ENV = "MARC_CAMERA_TOP_K"
+_RELATION_EVIDENCE_GUARD_ENV = "MARC_RELATION_EVIDENCE_GUARD_R01"
+_LANDMARK_SUPPLEMENT_MAX_ENV = "MARC_CAMERA_LANDMARK_SUPPLEMENT_MAX"
+_SPECIALIST_RESCUE_MAX_CALLS_ENV = "MARC_SPECIALIST_RESCUE_MAX_CALLS_R01"
 
 
 def parse_camera_top_k(raw: Optional[str] = None) -> int:
@@ -78,6 +81,68 @@ def parse_camera_top_k(raw: Optional[str] = None) -> int:
     if value <= 0:
         logger.warning("%s=%r <=0; falling back to 1", _CAMERA_TOP_K_ENV, raw)
         return 1
+    return value
+
+
+def relation_evidence_guard_enabled(raw: Optional[str] = None) -> bool:
+    """Opt-in guard for relation-consistent delayed-commit winners (default off)."""
+    if raw is None:
+        raw = os.environ.get(_RELATION_EVIDENCE_GUARD_ENV)
+    if raw is None:
+        return False
+    return str(raw).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def parse_landmark_supplement_max(raw: Optional[str] = None) -> int:
+    """Max extra shortlist cameras with landmark-only LW evidence (guard on only)."""
+    if raw is None:
+        raw = os.environ.get(_LANDMARK_SUPPLEMENT_MAX_ENV)
+    if raw is None:
+        return 1
+    text = str(raw).strip()
+    if not text:
+        return 1
+    try:
+        value = int(text)
+    except ValueError:
+        logger.warning("%s=%r invalid; falling back to 1", _LANDMARK_SUPPLEMENT_MAX_ENV, raw)
+        return 1
+    if value <= 0:
+        return 0
+    return value
+
+
+def parse_specialist_rescue_max_calls(raw: Optional[str] = None) -> int:
+    """Mission-wide specialist inference cap.
+
+    Guard OFF preserves production semantics: exactly one attempt per mission.
+    Guard ON allows bounded multi-camera evaluation (default 2).
+    """
+    if not relation_evidence_guard_enabled():
+        return 1
+    if raw is None:
+        raw = os.environ.get(_SPECIALIST_RESCUE_MAX_CALLS_ENV)
+    if raw is None:
+        return 2
+    text = str(raw).strip()
+    if not text:
+        return 2
+    try:
+        value = int(text)
+    except ValueError:
+        logger.warning(
+            "%s=%r invalid; falling back to 2",
+            _SPECIALIST_RESCUE_MAX_CALLS_ENV,
+            raw,
+        )
+        return 2
+    if value <= 0:
+        logger.warning(
+            "%s=%r <=0; falling back to 2",
+            _SPECIALIST_RESCUE_MAX_CALLS_ENV,
+            raw,
+        )
+        return 2
     return value
 
 
@@ -120,6 +185,8 @@ class Stage1RunTrace:
     scene_camera_count: int = 0
     delayed_commit_evaluated: int = 0
     delayed_commit_successes: int = 0
+    relation_evidence_guard_enabled: bool = False
+    landmark_shortlist_supplement: int = 0
     precise_detection_count: int = 0
     selected_target_label: Optional[str] = None
     selected_landmark_label: Optional[str] = None
@@ -1350,19 +1417,30 @@ class Stage1RuntimePipeline:
             precise_batch, parsed, target_rescue_added
         ):
             return precise_batch, 0
-        if trace.specialist_i3b_calls > 0:
+        max_calls = parse_specialist_rescue_max_calls()
+        if trace.specialist_i3b_calls >= max_calls:
+            logger.info(
+                "specialist i3b rescue skipped camera_id=%s target=%s "
+                "calls=%d max_calls=%d",
+                precise_batch.camera_id,
+                desired,
+                trace.specialist_i3b_calls,
+                max_calls,
+            )
             return precise_batch, 0
 
         logger.info(
-            "specialist i3b rescue start camera_id=%s target=%s",
+            "specialist i3b rescue start camera_id=%s target=%s calls=%d max_calls=%d",
             precise_batch.camera_id,
             desired,
+            trace.specialist_i3b_calls,
+            max_calls,
         )
         try:
             t_rescue = time.perf_counter()
             rescue_batch = self._run_specialist_i3b_rescue(precise_frame, parsed.target)
             timings.precise_ms += (time.perf_counter() - t_rescue) * 1000.0
-            trace.specialist_i3b_calls = 1
+            trace.specialist_i3b_calls += 1
         except Exception as exc:
             logger.warning(
                 "specialist i3b rescue failed camera_id=%s target=%s reason=%s",
@@ -1437,6 +1515,92 @@ class Stage1RuntimePipeline:
                 seen.add(rescue_batch.camera_id)
         return ordered
 
+
+    def _build_camera_shortlist(
+        self,
+        parsed: ParsedCommand,
+        lightweight_batches: Sequence[DetectionBatch],
+        top_k: int,
+        trace: Stage1RunTrace,
+    ) -> List[CameraSelection]:
+        """Rank cameras and optionally add bounded landmark-only LW candidates."""
+        ranked = TargetSelector.rank_cameras(parsed, lightweight_batches, limit=None)
+        shortlist = ranked[:top_k]
+        trace.relation_evidence_guard_enabled = relation_evidence_guard_enabled()
+        trace.landmark_shortlist_supplement = 0
+
+        if (
+            trace.relation_evidence_guard_enabled
+            and top_k > 1
+            and parsed.landmark
+            and parse_landmark_supplement_max() > 0
+        ):
+            in_shortlist = {candidate.camera_id for candidate in shortlist}
+            supplement_cap = parse_landmark_supplement_max()
+            added = 0
+            for candidate in ranked[top_k:]:
+                if candidate.camera_id in in_shortlist:
+                    continue
+                if not TargetSelector.landmark_only_lightweight_batch(
+                    candidate.detection_batch,
+                    parsed,
+                ):
+                    continue
+                shortlist.append(candidate)
+                in_shortlist.add(candidate.camera_id)
+                added += 1
+                logger.info(
+                    "[CameraShortlist] landmark supplement camera_id=%s "
+                    "preliminary_score=%s rank_after_top_k",
+                    candidate.camera_id,
+                    candidate.score,
+                )
+                if added >= supplement_cap:
+                    break
+            trace.landmark_shortlist_supplement = added
+
+        return shortlist
+
+    def _pick_delayed_commit_winner(
+        self,
+        successes: Sequence[_CameraEvalOutcome],
+        parsed: ParsedCommand,
+    ) -> _CameraEvalOutcome:
+        """Pick the best delayed-commit outcome, optionally preferring relation-consistent evidence."""
+        pool = list(successes)
+        if (
+            relation_evidence_guard_enabled()
+            and parsed.landmark
+            and parsed.relation
+        ):
+            relation_ok = [
+                outcome
+                for outcome in pool
+                if outcome.selected is not None
+                and TargetSelector.relation_evidence_accepted(
+                    outcome.selected, parsed
+                )
+            ]
+            if relation_ok:
+                if len(relation_ok) < len(pool):
+                    logger.info(
+                        "[DelayedCommit] relation_evidence_guard kept=%d filtered=%d",
+                        len(relation_ok),
+                        len(pool) - len(relation_ok),
+                    )
+                pool = relation_ok
+
+        pool.sort(
+            key=lambda outcome: (
+                -(
+                    outcome.selected.selection_score
+                    if outcome.selected is not None
+                    else float("-inf")
+                ),
+                outcome.preliminary_rank,
+            )
+        )
+        return pool[0]
 
     def _evaluate_selected_camera(
         self,
@@ -1957,8 +2121,8 @@ class Stage1RuntimePipeline:
         trace.camera_top_k = top_k
 
         t_rank = time.perf_counter()
-        shortlist = TargetSelector.rank_cameras(
-            parsed, lightweight_batches, limit=top_k
+        shortlist = self._build_camera_shortlist(
+            parsed, lightweight_batches, top_k, trace
         )
         timings.select_camera_ms += (time.perf_counter() - t_rank) * 1000.0
 
@@ -2126,17 +2290,7 @@ class Stage1RuntimePipeline:
                 which="target_selection",
             )
 
-        successes.sort(
-            key=lambda o: (
-                -(
-                    o.selected.selection_score
-                    if o.selected is not None
-                    else float("-inf")
-                ),
-                o.preliminary_rank,
-            )
-        )
-        winner = successes[0]
+        winner = self._pick_delayed_commit_winner(successes, parsed)
         camera_selection = winner.camera_selection
         selected = winner.selected
         precise_batch = winner.precise_batch
