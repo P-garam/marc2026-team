@@ -1,6 +1,7 @@
 # Runtime Participant Vision / CT Python deps (ROS Humble Python 3.10).
 # torch / torchvision are installed separately from the cu128 index in Dockerfile.runtime.
 ultralytics==8.4.115
+open_clip_torch==3.3.0
 # Ultralytics YOLOE prompt path requires the Python clip package (not mobileclip2_b.ts).
 git+https://github.com/ultralytics/CLIP.git@488e81a6711eea7346872b46ea928b367da8889d
 numpy

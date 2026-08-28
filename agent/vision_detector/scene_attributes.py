@@ -175,7 +175,7 @@ class OpenClipSceneEncoder:
         device: str,
         image_size: int = DEFAULT_SCENE_IMAGE_SIZE,
         zero_image_normalization: bool = True,
-        reparameterize: bool = True,
+        reparameterize: bool = False,
         expected_sha256: Optional[str] = MOBILECLIP2_S0_SHA256,
     ) -> None:
         import open_clip
@@ -315,7 +315,7 @@ class SceneAttributeProducer:
             device=device,
             image_size=DEFAULT_SCENE_IMAGE_SIZE,
             zero_image_normalization=True,
-            reparameterize=True,
+            reparameterize=False,
             expected_sha256=MOBILECLIP2_S0_SHA256,
         )
         return self._encoder

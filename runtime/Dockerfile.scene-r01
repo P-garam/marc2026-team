@@ -1,0 +1,6 @@
+FROM marc-runtime:local
+
+RUN pip3 install --no-cache-dir \
+    open_clip_torch==3.3.0
+
+WORKDIR /workspace

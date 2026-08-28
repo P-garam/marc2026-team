@@ -55,6 +55,7 @@ _MAX_TARGET_ROI_LANDMARK_SOURCES = 8
 _CAMERA_TOP_K_ENV = "MARC_CAMERA_TOP_K"
 
 
+
 def parse_camera_top_k(raw: Optional[str] = None) -> int:
     """Parse ``MARC_CAMERA_TOP_K``; invalid / empty / <=0 → safe default 1."""
     if raw is None:
