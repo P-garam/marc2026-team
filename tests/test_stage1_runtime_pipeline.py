@@ -63,6 +63,7 @@ def _pipeline(
     target_roi_rescue: DetectionBatch | None = None,
     target_roi_rescue_by_bbox: dict[tuple[float, float, float, float], DetectionBatch]
     | None = None,
+    specialist_i3b: DetectionBatch | None = None,
     frames: Sequence[RGBFrame] | None = None,
     refreshed_frames: Sequence[RGBFrame] | None = None,
     refreshed_lightweight: Sequence[DetectionBatch] | None = None,
@@ -84,6 +85,7 @@ def _pipeline(
     target_camera_rescue_calls: List[List[str]] = []
     target_roi_rescue_calls: List[tuple[str, tuple[float, float, float, float]]] = []
     landmark_rescue_calls: List[str] = []
+    specialist_i3b_calls: List[tuple[str, str]] = []
 
     initial_frames = list(frames) if frames is not None else [
         _frame(batch.camera_id, tag=b"\x01") for batch in lightweight
@@ -163,6 +165,14 @@ def _pipeline(
             return _batch(frame.camera_id, [])
         return target_roi_rescue
 
+    def specialist_i3b_vision(frame: RGBFrame, target: str):
+        specialist_i3b_calls.append((frame.camera_id, target))
+        assert specialist_i3b is not None
+        if specialist_i3b.camera_id != frame.camera_id:
+            return _batch(frame.camera_id, [])
+        return specialist_i3b
+
+
     camera_ids = sorted(
         {
             *(batch.camera_id for batch in lightweight),
@@ -175,6 +185,7 @@ def _pipeline(
             ),
             *(batch.camera_id for batch in (effective_target_camera_rescue or ())),
             *([landmark_rescue.camera_id] if landmark_rescue is not None else []),
+            *([specialist_i3b.camera_id] if specialist_i3b is not None else []),
             *(frame.camera_id for frame in initial_frames),
             *(frame.camera_id for frame in second_frames),
         }
@@ -202,6 +213,9 @@ def _pipeline(
             if target_roi_rescue is not None or target_roi_rescue_by_bbox is not None
             else None
         ),
+        specialist_i3b_vision=(
+            specialist_i3b_vision if specialist_i3b is not None else None
+        ),
     )
     pipeline._light_calls = light_calls  # type: ignore[attr-defined]
     pipeline._light_frame_ids = light_frame_ids  # type: ignore[attr-defined]
@@ -214,6 +228,7 @@ def _pipeline(
     pipeline._target_camera_rescue_calls = target_camera_rescue_calls  # type: ignore[attr-defined]
     pipeline._target_roi_rescue_calls = target_roi_rescue_calls  # type: ignore[attr-defined]
     pipeline._landmark_rescue_calls = landmark_rescue_calls  # type: ignore[attr-defined]
+    pipeline._specialist_i3b_calls = specialist_i3b_calls  # type: ignore[attr-defined]
     pipeline._initial_frames = initial_frames  # type: ignore[attr-defined]
     pipeline._refreshed_frames = second_frames  # type: ignore[attr-defined]
     return pipeline
@@ -4031,3 +4046,263 @@ class TestDelayedCameraCommitment(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestSpecialistI3bRuntimeIntegration(unittest.TestCase):
+    """MARC_SPECIALIST_RESCUE_I3B wiring in selected-camera evaluation."""
+
+    def tearDown(self):
+        os.environ.pop("MARC_SPECIALIST_RESCUE_I3B", None)
+
+    def test_flag_off_skips_specialist(self):
+        os.environ.pop("MARC_SPECIALIST_RESCUE_I3B", None)
+        precise = _batch(
+            CAM,
+            [
+                Detection(
+                    label="bench",
+                    confidence=0.9,
+                    bbox=(300.0, 300.0, 500.0, 450.0),
+                    camera_id=CAM,
+                ),
+            ],
+        )
+        pipeline = _pipeline(
+            lightweight=[
+                _batch(
+                    CAM,
+                    [
+                        Detection(
+                            label="tumbler",
+                            confidence=0.9,
+                            bbox=(100.0, 100.0, 200.0, 200.0),
+                            camera_id=CAM,
+                            representative_pixel=(150.0, 200.0),
+                        ),
+                        Detection(
+                            label="bench",
+                            confidence=0.85,
+                            bbox=(300.0, 300.0, 500.0, 450.0),
+                            camera_id=CAM,
+                        ),
+                    ],
+                )
+            ],
+            precise=precise,
+            target_rescue=_batch(CAM, []),
+            specialist_i3b=_batch(
+                CAM,
+                [
+                    Detection(
+                        label="tumbler",
+                        confidence=0.5,
+                        bbox=(100.0, 100.0, 140.0, 140.0),
+                        camera_id=CAM,
+                        representative_pixel=(120.0, 140.0),
+                    ),
+                ],
+            ),
+        )
+        with self.assertRaises(ResultBuildError):
+            pipeline.run("Find the tumbler on the bench.", client=object())
+        self.assertEqual(pipeline._specialist_i3b_calls, [])
+
+    def test_flag_on_target_rescue_success_skips_specialist(self):
+        os.environ["MARC_SPECIALIST_RESCUE_I3B"] = "1"
+        precise = _batch(
+            CAM,
+            [
+                Detection(
+                    label="bench",
+                    confidence=0.9,
+                    bbox=(300.0, 300.0, 500.0, 450.0),
+                    camera_id=CAM,
+                ),
+            ],
+        )
+        rescue = _batch(
+            CAM,
+            [
+                Detection(
+                    label="tumbler",
+                    confidence=0.35,
+                    bbox=(100.0, 100.0, 140.0, 140.0),
+                    camera_id=CAM,
+                    representative_pixel=(120.0, 140.0),
+                ),
+            ],
+        )
+        pipeline = _pipeline(
+            lightweight=[
+                _batch(
+                    CAM,
+                    [
+                        Detection(
+                            label="tumbler",
+                            confidence=0.9,
+                            bbox=(100.0, 100.0, 200.0, 200.0),
+                            camera_id=CAM,
+                            representative_pixel=(150.0, 200.0),
+                        ),
+                        Detection(
+                            label="bench",
+                            confidence=0.85,
+                            bbox=(300.0, 300.0, 500.0, 450.0),
+                            camera_id=CAM,
+                        ),
+                    ],
+                )
+            ],
+            precise=precise,
+            target_rescue=rescue,
+            specialist_i3b=_batch(CAM, []),
+        )
+        result = pipeline.run("Find the tumbler on the bench.", client=object())
+        self.assertEqual(result.target_type, "tumbler")
+        self.assertTrue(pipeline.last_trace.used_target_rescue)
+        self.assertEqual(pipeline._specialist_i3b_calls, [])
+
+    def test_flag_on_target_rescue_miss_uses_specialist_on_selected_camera(self):
+        os.environ["MARC_SPECIALIST_RESCUE_I3B"] = "1"
+        precise = _batch(
+            CAM,
+            [
+                Detection(
+                    label="bench",
+                    confidence=0.9,
+                    bbox=(300.0, 300.0, 500.0, 450.0),
+                    camera_id=CAM,
+                ),
+            ],
+        )
+        specialist = _batch(
+            CAM,
+            [
+                Detection(
+                    label="tumbler",
+                    confidence=0.42,
+                    bbox=(100.0, 100.0, 140.0, 140.0),
+                    camera_id=CAM,
+                    representative_pixel=(120.0, 140.0),
+                ),
+            ],
+        )
+        pipeline = _pipeline(
+            lightweight=[
+                _batch(
+                    CAM,
+                    [
+                        Detection(
+                            label="tumbler",
+                            confidence=0.9,
+                            bbox=(100.0, 100.0, 200.0, 200.0),
+                            camera_id=CAM,
+                            representative_pixel=(150.0, 200.0),
+                        ),
+                        Detection(
+                            label="bench",
+                            confidence=0.85,
+                            bbox=(300.0, 300.0, 500.0, 450.0),
+                            camera_id=CAM,
+                        ),
+                    ],
+                )
+            ],
+            precise=precise,
+            target_rescue=_batch(CAM, []),
+            specialist_i3b=specialist,
+        )
+        result = pipeline.run("Find the tumbler on the bench.", client=object())
+        self.assertEqual(result.target_type, "tumbler")
+        self.assertEqual(pipeline._specialist_i3b_calls, [(CAM, "tumbler")])
+        self.assertTrue(pipeline.last_trace.used_specialist_i3b_rescue)
+        self.assertEqual(pipeline.last_trace.specialist_i3b_calls, 1)
+
+    def test_flag_on_disallowed_target_skips_specialist(self):
+        os.environ["MARC_SPECIALIST_RESCUE_I3B"] = "1"
+        precise = _batch(
+            CAM,
+            [
+                Detection(
+                    label="bench",
+                    confidence=0.9,
+                    bbox=(300.0, 300.0, 500.0, 450.0),
+                    camera_id=CAM,
+                ),
+            ],
+        )
+        pipeline = _pipeline(
+            lightweight=[
+                _batch(
+                    CAM,
+                    [
+                        Detection(
+                            label="bench",
+                            confidence=0.85,
+                            bbox=(300.0, 300.0, 500.0, 450.0),
+                            camera_id=CAM,
+                        ),
+                    ],
+                )
+            ],
+            precise=precise,
+            target_rescue=_batch(CAM, []),
+            specialist_i3b=_batch(CAM, []),
+        )
+        with self.assertRaises(ResultBuildError):
+            pipeline.run("Find the person on the bench.", client=object())
+        self.assertEqual(pipeline._specialist_i3b_calls, [])
+
+    def test_flag_on_specialist_error_fail_closed(self):
+        os.environ["MARC_SPECIALIST_RESCUE_I3B"] = "1"
+        precise = _batch(
+            CAM,
+            [
+                Detection(
+                    label="bench",
+                    confidence=0.9,
+                    bbox=(300.0, 300.0, 500.0, 450.0),
+                    camera_id=CAM,
+                ),
+            ],
+        )
+
+        def boom(_frame: RGBFrame, _target: str):
+            raise RuntimeError("specialist boom")
+
+        pipeline = Stage1RuntimePipeline(
+            pose_provider=make_mock_pose_provider(camera_ids=[CAM]),
+            frame_provider=lambda _c: [_frame(CAM)],
+            precise_frame_provider=lambda _c, _id: _frame(CAM),
+            intrinsics_provider=lambda _c, _id: INTRINSICS,
+            lightweight_vision=lambda frames: [
+                _batch(
+                    CAM,
+                    [
+                        Detection(
+                            label="tumbler",
+                            confidence=0.9,
+                            bbox=(100.0, 100.0, 200.0, 200.0),
+                            camera_id=CAM,
+                            representative_pixel=(150.0, 200.0),
+                        ),
+                        Detection(
+                            label="bench",
+                            confidence=0.85,
+                            bbox=(300.0, 300.0, 500.0, 450.0),
+                            camera_id=CAM,
+                        ),
+                    ],
+                )
+            ],
+            precise_vision=lambda _f: precise,
+            target_rescue_vision=lambda _f: _batch(CAM, []),
+            specialist_i3b_vision=boom,
+        )
+        with self.assertRaises(ResultBuildError):
+            pipeline.run("Find the tumbler on the bench.", client=object())
+        self.assertEqual(pipeline.last_trace.specialist_i3b_calls, 0)
+        self.assertFalse(pipeline.last_trace.used_specialist_i3b_rescue)
+
+
+

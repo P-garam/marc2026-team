@@ -47,6 +47,11 @@ from agent.vision_detector import (
 )
 from agent.vision_detector.rescue import ROIRescuePreset
 from agent.vision_detector.scene_attributes import SceneAttributeResult
+from agent.vision_detector.specialist_i3b import (
+    SpecialistI3BDetector,
+    specialist_i3b_target_allowed,
+    specialist_rescue_i3b_enabled,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -140,6 +145,8 @@ class Stage1RunTrace:
     target_roi_hit_camera_count: int = 0
     target_rescue_calls: int = 0
     used_target_rescue: bool = False
+    specialist_i3b_calls: int = 0
+    used_specialist_i3b_rescue: bool = False
     used_preserved_camera_target: bool = False
     preserved_camera_target_count: int = 0
     landmark_rescue_calls: int = 0
@@ -169,6 +176,7 @@ MugRescueVisionFn = Callable[[RGBFrame], DetectionBatch]
 MugCameraRescueVisionFn = Callable[[Sequence[RGBFrame]], Sequence[DetectionBatch]]
 LandmarkRescueVisionFn = Callable[[RGBFrame], DetectionBatch]
 TargetRescueVisionFn = Callable[[RGBFrame], DetectionBatch]
+SpecialistI3bVisionFn = Callable[[RGBFrame, str], DetectionBatch]
 TargetCameraRescueVisionFn = Callable[[Sequence[RGBFrame]], Sequence[DetectionBatch]]
 TargetRoiRescueVisionFn = Callable[[RGBFrame, Sequence[float]], DetectionBatch]
 SceneProducerFn = Callable[[Sequence[RGBFrame], str], SceneAttributeResult]
@@ -316,6 +324,7 @@ class Stage1RuntimePipeline:
         target_rescue_vision: Optional[TargetRescueVisionFn] = None,
         target_camera_rescue_vision: Optional[TargetCameraRescueVisionFn] = None,
         target_roi_rescue_vision: Optional[TargetRoiRescueVisionFn] = None,
+        specialist_i3b_vision: Optional[SpecialistI3bVisionFn] = None,
         scene_producer: Optional[SceneAttributeProducer | SceneProducerFn] = None,
     ) -> None:
         self._detector = detector
@@ -333,7 +342,9 @@ class Stage1RuntimePipeline:
         self._target_rescue_vision = target_rescue_vision
         self._target_camera_rescue_vision = target_camera_rescue_vision
         self._target_roi_rescue_vision = target_roi_rescue_vision
+        self._specialist_i3b_vision = specialist_i3b_vision
         self._scene_producer = scene_producer
+        self._specialist_i3b: Optional[SpecialistI3BDetector] = None
         self.last_trace: Optional[Stage1RunTrace] = None
 
     @staticmethod
@@ -478,6 +489,11 @@ class Stage1RuntimePipeline:
             self._detector = YOLOEVisionDetector()
         return self._detector
 
+    def _ensure_specialist_i3b(self) -> SpecialistI3BDetector:
+        if self._specialist_i3b is None:
+            self._specialist_i3b = SpecialistI3BDetector.from_env()
+        return self._specialist_i3b
+
     def _run_lightweight(self, frames: Sequence[RGBFrame]) -> Sequence[DetectionBatch]:
         if self._lightweight_vision is not None:
             return self._lightweight_vision(frames)
@@ -499,6 +515,13 @@ class Stage1RuntimePipeline:
         preset = target_rescue_preset(target)
         detector = self._ensure_detector()
         return detector.detect_local_with_preset(frame, preset).to_common()
+
+    def _run_specialist_i3b_rescue(self, frame: RGBFrame, target: str) -> DetectionBatch:
+        """Run closed-set specialist inference on one selected-camera frame."""
+        if self._specialist_i3b_vision is not None:
+            return self._specialist_i3b_vision(frame, target)
+        detector = self._ensure_specialist_i3b()
+        return detector.detect(frame, target)
 
     def _run_mug_rescue(self, frame: RGBFrame) -> DetectionBatch:
         """Backward-compatible alias for mug targeted rescue."""
@@ -1293,6 +1316,100 @@ class Stage1RuntimePipeline:
             )
         return combined, added
 
+    def _should_attempt_specialist_i3b_rescue(
+        self,
+        precise_batch: DetectionBatch,
+        parsed: ParsedCommand,
+        target_rescue_added: int,
+    ) -> bool:
+        if not specialist_rescue_i3b_enabled():
+            return False
+        desired = normalize_label(parsed.target)
+        if not specialist_i3b_target_allowed(desired):
+            return False
+        if target_rescue_added > 0:
+            return False
+        if any(
+            normalize_label(det.label) == desired for det in precise_batch.detections
+        ):
+            return False
+        return True
+
+    def _try_specialist_i3b_rescue(
+        self,
+        precise_batch: DetectionBatch,
+        precise_frame: RGBFrame,
+        parsed: ParsedCommand,
+        trace: Stage1RunTrace,
+        timings: Stage1Timings,
+        target_rescue_added: int,
+    ) -> tuple[DetectionBatch, int]:
+        """One-shot specialist fallback after production target rescue missed."""
+        desired = normalize_label(parsed.target)
+        if not self._should_attempt_specialist_i3b_rescue(
+            precise_batch, parsed, target_rescue_added
+        ):
+            return precise_batch, 0
+        if trace.specialist_i3b_calls > 0:
+            return precise_batch, 0
+
+        logger.info(
+            "specialist i3b rescue start camera_id=%s target=%s",
+            precise_batch.camera_id,
+            desired,
+        )
+        try:
+            t_rescue = time.perf_counter()
+            rescue_batch = self._run_specialist_i3b_rescue(precise_frame, parsed.target)
+            timings.precise_ms += (time.perf_counter() - t_rescue) * 1000.0
+            trace.specialist_i3b_calls = 1
+        except Exception as exc:
+            logger.warning(
+                "specialist i3b rescue failed camera_id=%s target=%s reason=%s",
+                precise_batch.camera_id,
+                desired,
+                exc,
+                exc_info=True,
+            )
+            return precise_batch, 0
+
+        try:
+            if rescue_batch.camera_id != precise_batch.camera_id:
+                raise ResultBuildError(
+                    "specialist i3b batch camera_id does not match precise batch: "
+                    f"{rescue_batch.camera_id!r} != {precise_batch.camera_id!r}",
+                    which="camera_id",
+                )
+            combined, added = self._append_target_only_from_batch(
+                precise_batch, rescue_batch, desired
+            )
+        except ResultBuildError as exc:
+            logger.warning(
+                "specialist i3b rescue failed camera_id=%s target=%s reason=%s",
+                precise_batch.camera_id,
+                desired,
+                exc,
+            )
+            return precise_batch, 0
+
+        if added:
+            trace.used_specialist_i3b_rescue = True
+            logger.info(
+                "target fallback source=specialist_i3b camera_id=%s target=%s "
+                "detections_added=%d",
+                precise_batch.camera_id,
+                desired,
+                added,
+            )
+        else:
+            logger.info(
+                "specialist i3b rescue miss camera_id=%s target=%s",
+                precise_batch.camera_id,
+                desired,
+            )
+        return combined, added
+
+
     @classmethod
     def _merge_batches_by_camera(
         cls,
@@ -1362,6 +1479,7 @@ class Stage1RuntimePipeline:
 
         target_preservation_added = 0
         target_rescue_added = 0
+        specialist_added = 0
         if selected is None and trace.used_target_roi_rescue:
             precise_batch, target_preservation_added = (
                 self._append_selected_camera_target(
@@ -1387,6 +1505,18 @@ class Stage1RuntimePipeline:
                 timings,
             )
             if target_rescue_added:
+                trace.precise_detection_count = len(precise_batch.detections)
+
+        if selected is None and target_rescue_added == 0:
+            precise_batch, specialist_added = self._try_specialist_i3b_rescue(
+                precise_batch,
+                precise_frame,
+                parsed,
+                trace,
+                timings,
+                target_rescue_added,
+            )
+            if specialist_added:
                 trace.precise_detection_count = len(precise_batch.detections)
 
         logger.info(
@@ -1416,6 +1546,7 @@ class Stage1RuntimePipeline:
         if (
             selected is None
             or target_rescue_added
+            or specialist_added
             or landmark_added
             or landmark_rescue_added
         ):
