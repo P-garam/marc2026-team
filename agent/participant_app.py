@@ -11,12 +11,13 @@ Official ``demo/participant_app.py`` is left untouched as the baseline reference
 from __future__ import annotations
 
 import logging
-import sys
 
 from marc_sdk import MARCClient
 
 from agent.result_builder import ResultBuildError
 from agent.stage1_runtime import Stage1RuntimePipeline
+from agent.vision_detector.detector import YOLOEVisionDetector
+from agent.vision_detector.rescue import prewarm_stage1_yoloe_prompts
 
 log = logging.getLogger("agent.participant_app")
 
@@ -27,6 +28,7 @@ class Stage1Participant:
     def __init__(self) -> None:
         self.client = MARCClient.from_env()
         self.pipeline: Stage1RuntimePipeline | None = None
+        self._detector: YOLOEVisionDetector | None = None
         self._register_handlers()
 
     def _register_handlers(self) -> None:
@@ -37,8 +39,15 @@ class Stage1Participant:
 
     def _ensure_pipeline(self) -> Stage1RuntimePipeline:
         if self.pipeline is None:
-            # Node / TF listener require an active MARCClient connection.
-            self.pipeline = Stage1RuntimePipeline.from_connected_client(self.client)
+            if self.client.node is None:
+                raise RuntimeError(
+                    "Stage1RuntimePipeline requires connect() before mission handling"
+                )
+            detector = self._detector
+            self.pipeline = Stage1RuntimePipeline.from_connected_client(
+                self.client,
+                detector=detector,
+            )
             log.info("Stage1RuntimePipeline ready (runtime pose provider attached)")
         return self.pipeline
 
@@ -87,13 +96,27 @@ class Stage1Participant:
         log.info("[TIME] expired: %s", which)
 
     def run(self) -> None:
+        detector = YOLOEVisionDetector()
+        try:
+            detector = prewarm_stage1_yoloe_prompts(detector)
+        except Exception:
+            log.warning(
+                "[Stage1] vision prewarm failed; continuing with detector",
+                exc_info=True,
+            )
+        self._detector = detector
+
         if not self.client.connect():
             raise SystemExit(
                 "Registration failed — check the runtime and MARC_TOKEN "
                 "(token value is not logged)."
             )
-        # Build pipeline after connect so TF listener can attach to client.node.
-        self._ensure_pipeline()
+
+        self.pipeline = Stage1RuntimePipeline.from_connected_client(
+            self.client,
+            detector=detector,
+        )
+        log.info("Stage1RuntimePipeline ready (runtime pose provider attached)")
         self.client.run()
 
 

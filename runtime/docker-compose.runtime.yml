@@ -36,6 +36,7 @@ services:
       # Credentials only when starting the real participant (next step).
       MARC_TEAM_ID: "${MARC_TEAM_ID:-sovis}"
       MARC_TOKEN: "${MARC_TOKEN:-}"
+      MARC_MUG_RESCUE_R01: "${MARC_MUG_RESCUE_R01:-1}"
     volumes:
       # Live team code (feature/runtime-integration worktree on server).
       - ..:/workspace:rw

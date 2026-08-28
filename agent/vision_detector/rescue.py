@@ -9,11 +9,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 import os
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from agent.schemas import normalize_label
 
 from .detector import InferencePreset
+
+if TYPE_CHECKING:
+    from .detector import YOLOEVisionDetector
 
 
 MUG_RESCUE_PRESET = InferencePreset(
@@ -110,6 +113,75 @@ _LANDMARK_RESCUE_IMAGE_SIZE = 1280
 _LANDMARK_RESCUE_CONFIDENCE = 0.15
 
 
+def stage1_prewarm_prompt_catalog() -> tuple[InferencePreset, ...]:
+    """Minimal YOLOE prompt tuples to warm before MARC registration.
+
+    Six unique tuples cover lightweight DEFAULT seeding plus rescue paths whose
+    prompt strings differ from DEFAULT_PROMPTS. Single-prompt rescues that reuse
+    DEFAULT text (tumbler, umbrella, common landmarks) are omitted.
+    """
+    from .detector import DEFAULT_LIGHTWEIGHT_PRESET
+
+    return (
+        DEFAULT_LIGHTWEIGHT_PRESET,
+        MUG_RESCUE_PRESET_R01,
+        target_rescue_preset("sunblock"),
+        target_rescue_preset("pencilcase"),
+        SUNBLOCK_ROI_RESCUE_PRESET.inference_preset,
+        landmark_rescue_preset("fire hydrant"),
+    )
+
+
+def prewarm_stage1_yoloe_prompts(
+    detector: Optional["YOLOEVisionDetector"] = None,
+) -> "YOLOEVisionDetector":
+    """Load YOLOE (if needed) and warm the Stage 1 production prompt catalog.
+
+    Does not require ROS, CCTV frames, or an active MARC session. Never raises —
+    failures are logged and the detector is returned for reuse when possible.
+    """
+    from time import perf_counter
+
+    from .detector import LOGGER, YOLOEVisionDetector
+
+    det = detector or YOLOEVisionDetector()
+    presets = stage1_prewarm_prompt_catalog()
+    started = perf_counter()
+    try:
+        results = det.prewarm_prompt_embeddings(presets)
+    except Exception as exc:
+        LOGGER.warning(
+            "stage1 yoloe prewarm failed: %s",
+            exc,
+            exc_info=True,
+        )
+        return det
+
+    elapsed_ms = (perf_counter() - started) * 1000.0
+    misses = sum(
+        1
+        for item in results
+        if item.embedding_cache_source == "miss" and item.error is None
+    )
+    hits = sum(
+        1
+        for item in results
+        if item.embedding_cache_hit and item.error is None
+    )
+    failures = sum(1 for item in results if item.error)
+    LOGGER.info(
+        "stage1 yoloe prewarm finished catalog_presets=%d unique_prompt_sets=%d "
+        "cache_hits=%d cache_misses=%d failures=%d total_ms=%.1f",
+        len(presets),
+        len(results),
+        hits,
+        misses,
+        failures,
+        elapsed_ms,
+    )
+    return det
+
+
 def landmark_rescue_preset(landmark: str) -> InferencePreset:
     """Build a one-prompt preset for ``parsed.landmark`` on the selected camera."""
     prompt = normalize_label(landmark)
@@ -130,6 +202,8 @@ __all__ = [
     "ROIRescuePreset",
     "SUNBLOCK_ROI_RESCUE_PRESET",
     "landmark_rescue_preset",
+    "prewarm_stage1_yoloe_prompts",
+    "stage1_prewarm_prompt_catalog",
     "target_rescue_preset",
     "target_roi_rescue_preset",
 ]

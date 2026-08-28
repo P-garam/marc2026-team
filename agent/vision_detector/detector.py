@@ -291,6 +291,20 @@ def _clamp_detection_to_frame(
     )
 
 
+@dataclass(frozen=True)
+class PromptPrewarmResult:
+    """Outcome of warming one unique YOLOE prompt tuple (no image inference)."""
+
+    preset_name: str
+    prompts: tuple[str, ...]
+    prompt_changed: bool
+    embedding_cache_hit: Optional[bool]
+    embedding_cache_source: Optional[str]
+    embedding_ms: float
+    set_classes_ms: float
+    error: Optional[str] = None
+
+
 class YOLOEVisionDetector:
     """Run YOLOE-26N-Seg and return the shared Stage 1 contract.
 
@@ -522,6 +536,87 @@ class YOLOEVisionDetector:
         set_classes_ms = (perf_counter() - set_classes_started) * 1000.0
         self._active_prompts = prompts
         return True, cache_hit, embedding_ms, set_classes_ms, cache_source
+
+    def prewarm_prompt_embeddings(
+        self,
+        presets: Sequence[InferencePreset],
+    ) -> list[PromptPrewarmResult]:
+        """Install prompt embeddings for production presets without running predict.
+
+        Failures are recorded per preset and do not raise — startup must stay alive.
+        """
+        results: list[PromptPrewarmResult] = []
+        seen: set[tuple[str, ...]] = set()
+        try:
+            model = self._get_model()
+        except Exception as exc:
+            LOGGER.warning(
+                "vision prewarm model load failed: %s",
+                exc,
+                exc_info=True,
+            )
+            return results
+
+        for preset in presets:
+            prompts = preset.prompts
+            if prompts in seen:
+                continue
+            seen.add(prompts)
+            try:
+                if self._model_was_injected:
+                    activation = self._activate_prompts(model, prompts)
+                else:
+                    with _working_directory(self.model_path.resolve().parent):
+                        activation = self._activate_prompts(model, prompts)
+                changed, hit, emb_ms, set_ms, source = activation
+                result = PromptPrewarmResult(
+                    preset_name=preset.name,
+                    prompts=prompts,
+                    prompt_changed=changed,
+                    embedding_cache_hit=hit,
+                    embedding_cache_source=source,
+                    embedding_ms=round(emb_ms, 3),
+                    set_classes_ms=round(set_ms, 3),
+                )
+                results.append(result)
+                LOGGER.info(
+                    "vision prewarm preset=%s prompts=%d embedding_cache_hit=%s "
+                    "embedding_cache_source=%s embedding_ms=%.1f set_classes_ms=%.1f",
+                    preset.name,
+                    len(prompts),
+                    hit,
+                    source,
+                    emb_ms,
+                    set_ms,
+                )
+            except Exception as exc:
+                LOGGER.warning(
+                    "vision prewarm failed preset=%s reason=%s",
+                    preset.name,
+                    exc,
+                    exc_info=True,
+                )
+                results.append(
+                    PromptPrewarmResult(
+                        preset_name=preset.name,
+                        prompts=prompts,
+                        prompt_changed=False,
+                        embedding_cache_hit=None,
+                        embedding_cache_source=None,
+                        embedding_ms=0.0,
+                        set_classes_ms=0.0,
+                        error=str(exc),
+                    )
+                )
+
+        failures = sum(1 for item in results if item.error)
+        LOGGER.info(
+            "vision prewarm complete unique_prompt_sets=%d recorded=%d failures=%d",
+            len(seen),
+            len(results),
+            failures,
+        )
+        return results
 
     def detect(
         self,
