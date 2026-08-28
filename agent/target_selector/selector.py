@@ -212,6 +212,75 @@ class TargetSelector:
         return score, reasons
 
     @classmethod
+    def relation_evidence_accepted(
+        cls,
+        selected: SelectedTarget,
+        parsed_command: ParsedCommand,
+    ) -> bool:
+        """Return whether target/landmark geometry satisfies the parsed relation.
+
+        When no landmark or relation is requested, any selected target is accepted.
+        When both are requested, the target and landmark detections must exist,
+        the relation type must be supported by ``check_relation``, and the
+        geometric test must be positive.
+        """
+        desired_landmark = (
+            normalize_label(parsed_command.landmark)
+            if parsed_command.landmark
+            else None
+        )
+        relation = (parsed_command.relation or "").strip().lower()
+        if not desired_landmark or not relation:
+            return True
+
+        target_type = normalize_label(parsed_command.target)
+        if not target_type:
+            return False
+        if normalize_label(selected.detection.label) != target_type:
+            return False
+
+        landmark_det = selected.landmark_detection
+        if landmark_det is None:
+            return False
+        if normalize_label(landmark_det.label) != desired_landmark:
+            return False
+
+        rel_match = cls.check_relation(
+            selected.detection.bbox,
+            landmark_det.bbox,
+            parsed_command.relation,
+        )
+        if rel_match is None:
+            return False
+        return rel_match is True
+
+    @classmethod
+    def landmark_only_lightweight_batch(
+        cls,
+        batch: DetectionBatch,
+        parsed_command: ParsedCommand,
+    ) -> bool:
+        """True when lightweight saw the landmark but not the requested target."""
+        desired_landmark = (
+            normalize_label(parsed_command.landmark)
+            if parsed_command.landmark
+            else None
+        )
+        target_type = normalize_label(parsed_command.target)
+        if not desired_landmark or not target_type:
+            return False
+        if not batch.detections:
+            return False
+        has_target = any(
+            normalize_label(det.label) == target_type for det in batch.detections
+        )
+        if has_target:
+            return False
+        return any(
+            normalize_label(det.label) == desired_landmark for det in batch.detections
+        )
+
+    @classmethod
     def select_target(
         cls,
         parsed_command: ParsedCommand,
