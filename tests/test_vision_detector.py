@@ -200,6 +200,36 @@ class YOLOEVisionDetectorTests(unittest.TestCase):
 
         self.assertEqual(batch.detections, ())
 
+    def test_closed_set_checkpoint_mode_does_not_replace_trained_classes(self):
+        model = FakeModel(
+            FakeResult(
+                FakeBoxes(confidence=[0.34]),
+                names={0: "tumbler"},
+            )
+        )
+        detector = YOLOEVisionDetector(
+            prompts=("tumbler", "pencilcase", "umbrella", "mug", "sunblock"),
+            confidence=0.10,
+            image_size=1280,
+            device="cpu",
+            model=model,
+            install_prompts=False,
+        )
+
+        with tempfile.TemporaryDirectory() as folder:
+            batch = detector.detect(self._image_file(folder))
+
+        self.assertEqual(model.prompt_history, [])
+        self.assertEqual(model.embedding_history, [])
+        self.assertEqual(model.predict_arguments["conf"], 0.10)
+        self.assertEqual(model.predict_arguments["imgsz"], 1280)
+        self.assertEqual(batch.detections[0].label, "tumbler")
+        self.assertFalse(detector.last_timing.prompt_changed)
+        self.assertEqual(
+            detector.last_timing.embedding_cache_source,
+            "checkpoint",
+        )
+
     def test_common_batch_preserves_target_landmark_and_image_metadata(self):
         local_batch = VisionDetectionBatch(
             source_id="camera-01",

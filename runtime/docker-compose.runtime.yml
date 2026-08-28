@@ -28,6 +28,9 @@ services:
       RMW_IMPLEMENTATION: rmw_fastrtps_cpp
       ROS_DOMAIN_ID: "${ROS_DOMAIN_ID:-0}"
       YOLO_AUTOINSTALL: "false"
+      # I3B is a selected-camera rescue only. Default OFF preserves production.
+      MARC_SPECIALIST_RESCUE_I3B: "${MARC_SPECIALIST_RESCUE_I3B:-0}"
+      MARC_SPECIALIST_MODEL_PATH: "${MARC_SPECIALIST_MODEL_PATH:-/workspace/models/yoloe-26n-specialist-i3b-focused-v1.pt}"
       # Repo root only — do not add /workspace/marc_sdk (shadows stdlib types).
       PYTHONPATH: /workspace
       # Credentials only when starting the real participant (next step).

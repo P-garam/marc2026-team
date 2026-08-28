@@ -117,7 +117,7 @@ class VisionInferenceTiming:
     set_classes_ms: float
     predict_ms: float
     total_ms: float
-    # "tuple" | "prompt_reuse" | "miss" | None (unchanged active prompts)
+    # "tuple" | "prompt_reuse" | "miss" | "checkpoint" | None
     embedding_cache_source: Optional[str] = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -308,6 +308,7 @@ class YOLOEVisionDetector:
         model: Optional[Any] = None,
         lightweight_preset: Optional[InferencePreset] = None,
         precise_preset: Optional[InferencePreset] = None,
+        install_prompts: bool = True,
     ) -> None:
         configured_prompts = tuple(
             prompt.strip() for prompt in prompts if prompt.strip()
@@ -331,6 +332,10 @@ class YOLOEVisionDetector:
         self.confidence = self.precise_preset.confidence
         self.image_size = self.precise_preset.image_size
         self.device = device
+        # Closed-set specialist checkpoints already contain their trained class
+        # head. Calling YOLOE.set_classes() would replace that state with fresh
+        # open-vocabulary prompt embeddings, so specialist callers opt out.
+        self.install_prompts = bool(install_prompts)
         self._model = model
         self._model_was_injected = model is not None
         self._active_prompts: Optional[tuple[str, ...]] = None
@@ -835,7 +840,11 @@ class YOLOEVisionDetector:
             original_shape = None
 
         model = self._get_model()
-        if self._model_was_injected:
+        if not self.install_prompts:
+            # Preserve the checkpoint's trained closed-set head exactly as
+            # loaded. The preset still controls confidence and image size.
+            activation = (False, None, 0.0, 0.0, "checkpoint")
+        elif self._model_was_injected:
             activation = self._activate_prompts(model, preset.prompts)
         else:
             # YOLOE resolves its MobileCLIP asset while prompt embeddings are

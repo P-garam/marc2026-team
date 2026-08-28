@@ -58,6 +58,7 @@ def _pipeline(
     mug_rescue: DetectionBatch | None = None,
     mug_camera_rescue: Sequence[DetectionBatch] | None = None,
     target_rescue: DetectionBatch | None = None,
+    specialist_rescue: DetectionBatch | None = None,
     target_camera_rescue: Sequence[DetectionBatch] | None = None,
     landmark_rescue: DetectionBatch | None = None,
     target_roi_rescue: DetectionBatch | None = None,
@@ -81,6 +82,7 @@ def _pipeline(
     mug_camera_rescue_calls: List[List[str]] = []
     mug_camera_rescue_frame_ids: List[List[int]] = []
     target_rescue_calls: List[str] = []
+    specialist_rescue_calls: List[str] = []
     target_camera_rescue_calls: List[List[str]] = []
     target_roi_rescue_calls: List[tuple[str, tuple[float, float, float, float]]] = []
     landmark_rescue_calls: List[str] = []
@@ -139,6 +141,13 @@ def _pipeline(
     def target_rescue_vision(frame: RGBFrame):
         return mug_rescue_vision(frame)
 
+    def specialist_rescue_vision(frame: RGBFrame):
+        specialist_rescue_calls.append(frame.camera_id)
+        assert specialist_rescue is not None
+        if specialist_rescue.camera_id != frame.camera_id:
+            return _batch(frame.camera_id, [])
+        return specialist_rescue
+
     def target_camera_rescue_vision(frames_in: Sequence[RGBFrame]):
         return mug_camera_rescue_vision(frames_in)
 
@@ -174,6 +183,7 @@ def _pipeline(
                 else []
             ),
             *(batch.camera_id for batch in (effective_target_camera_rescue or ())),
+            *([specialist_rescue.camera_id] if specialist_rescue is not None else []),
             *([landmark_rescue.camera_id] if landmark_rescue is not None else []),
             *(frame.camera_id for frame in initial_frames),
             *(frame.camera_id for frame in second_frames),
@@ -197,6 +207,9 @@ def _pipeline(
         landmark_rescue_vision=(
             landmark_rescue_vision if landmark_rescue is not None else None
         ),
+        specialist_rescue_vision=(
+            specialist_rescue_vision if specialist_rescue is not None else None
+        ),
         target_roi_rescue_vision=(
             target_roi_rescue_vision
             if target_roi_rescue is not None or target_roi_rescue_by_bbox is not None
@@ -211,6 +224,7 @@ def _pipeline(
     pipeline._mug_camera_rescue_calls = mug_camera_rescue_calls  # type: ignore[attr-defined]
     pipeline._mug_camera_rescue_frame_ids = mug_camera_rescue_frame_ids  # type: ignore[attr-defined]
     pipeline._target_rescue_calls = target_rescue_calls  # type: ignore[attr-defined]
+    pipeline._specialist_rescue_calls = specialist_rescue_calls  # type: ignore[attr-defined]
     pipeline._target_camera_rescue_calls = target_camera_rescue_calls  # type: ignore[attr-defined]
     pipeline._target_roi_rescue_calls = target_roi_rescue_calls  # type: ignore[attr-defined]
     pipeline._landmark_rescue_calls = landmark_rescue_calls  # type: ignore[attr-defined]
@@ -2361,6 +2375,144 @@ class TestGenericTargetRescue(unittest.TestCase):
         self.assertEqual(pipeline.last_trace.landmark_rescue_calls, 1)
         self.assertTrue(pipeline.last_trace.used_landmark_rescue)
         self.assertEqual(pipeline.last_trace.target_rescue_calls, 0)
+
+
+class TestI3BSpecialistRescue(unittest.TestCase):
+    def tearDown(self):
+        os.environ.pop("MARC_SPECIALIST_RESCUE_I3B", None)
+        os.environ.pop("MARC_SPECIALIST_MODEL_PATH", None)
+
+    @staticmethod
+    def _inputs():
+        light = _batch(
+            CAM,
+            [
+                Detection(
+                    label="tumbler",
+                    confidence=0.9,
+                    bbox=(100.0, 100.0, 200.0, 200.0),
+                    camera_id=CAM,
+                    representative_pixel=(150.0, 200.0),
+                ),
+                Detection(
+                    label="bench",
+                    confidence=0.85,
+                    bbox=(300.0, 300.0, 500.0, 450.0),
+                    camera_id=CAM,
+                ),
+            ],
+        )
+        precise = _batch(
+            CAM,
+            [
+                Detection(
+                    label="bench",
+                    confidence=0.9,
+                    bbox=(300.0, 300.0, 500.0, 450.0),
+                    camera_id=CAM,
+                ),
+            ],
+        )
+        specialist = _batch(
+            CAM,
+            [
+                Detection(
+                    label="tumbler",
+                    confidence=0.34,
+                    bbox=(100.0, 100.0, 140.0, 140.0),
+                    camera_id=CAM,
+                    representative_pixel=(120.0, 140.0),
+                ),
+                Detection(
+                    label="mug",
+                    confidence=0.65,
+                    bbox=(500.0, 100.0, 560.0, 170.0),
+                    camera_id=CAM,
+                ),
+            ],
+        )
+        return light, precise, specialist
+
+    def test_feature_disabled_does_not_call_specialist(self):
+        light, precise, specialist = self._inputs()
+        pipeline = _pipeline(
+            lightweight=[light],
+            precise=precise,
+            target_rescue=_batch(CAM, []),
+            specialist_rescue=specialist,
+        )
+
+        with self.assertRaises(ResultBuildError):
+            pipeline.run("Find the tumbler on the bench.", client=object())
+
+        self.assertEqual(pipeline.last_trace.specialist_rescue_calls, 0)
+        self.assertFalse(pipeline.last_trace.used_specialist_rescue)
+        self.assertEqual(pipeline._specialist_rescue_calls, [])
+
+    def test_feature_enabled_adds_only_requested_target(self):
+        light, precise, specialist = self._inputs()
+        os.environ["MARC_SPECIALIST_RESCUE_I3B"] = "1"
+        pipeline = _pipeline(
+            lightweight=[light],
+            precise=precise,
+            target_rescue=_batch(CAM, []),
+            specialist_rescue=specialist,
+        )
+
+        result = pipeline.run("Find the tumbler on the bench.", client=object())
+
+        self.assertEqual(result.target_type, "tumbler")
+        self.assertEqual(pipeline.last_trace.specialist_rescue_calls, 1)
+        self.assertTrue(pipeline.last_trace.used_specialist_rescue)
+        self.assertEqual(pipeline._specialist_rescue_calls, [CAM])
+        self.assertEqual(pipeline.last_trace.precise_detection_count, 2)
+
+    def test_production_rescue_success_skips_specialist(self):
+        light, precise, specialist = self._inputs()
+        os.environ["MARC_SPECIALIST_RESCUE_I3B"] = "1"
+        production_rescue = _batch(
+            CAM,
+            [
+                Detection(
+                    label="tumbler",
+                    confidence=0.52,
+                    bbox=(100.0, 100.0, 140.0, 140.0),
+                    camera_id=CAM,
+                    representative_pixel=(120.0, 140.0),
+                ),
+            ],
+        )
+        pipeline = _pipeline(
+            lightweight=[light],
+            precise=precise,
+            target_rescue=production_rescue,
+            specialist_rescue=specialist,
+        )
+
+        result = pipeline.run("Find the tumbler on the bench.", client=object())
+
+        self.assertEqual(result.target_type, "tumbler")
+        self.assertEqual(pipeline.last_trace.target_rescue_calls, 1)
+        self.assertTrue(pipeline.last_trace.used_target_rescue)
+        self.assertEqual(pipeline.last_trace.specialist_rescue_calls, 0)
+        self.assertFalse(pipeline.last_trace.used_specialist_rescue)
+        self.assertEqual(pipeline._specialist_rescue_calls, [])
+
+    def test_missing_checkpoint_fails_closed(self):
+        light, precise, _specialist = self._inputs()
+        os.environ["MARC_SPECIALIST_RESCUE_I3B"] = "true"
+        os.environ["MARC_SPECIALIST_MODEL_PATH"] = "missing-i3b.pt"
+        pipeline = _pipeline(
+            lightweight=[light],
+            precise=precise,
+            target_rescue=_batch(CAM, []),
+        )
+
+        with self.assertRaises(ResultBuildError):
+            pipeline.run("Find the tumbler on the bench.", client=object())
+
+        self.assertEqual(pipeline.last_trace.specialist_rescue_calls, 1)
+        self.assertFalse(pipeline.last_trace.used_specialist_rescue)
 
 
 class TestTargetRoiCameraRescue(unittest.TestCase):
