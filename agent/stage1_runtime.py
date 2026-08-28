@@ -12,6 +12,7 @@ import logging
 import os
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, List, Optional, Sequence, Tuple
 
 from marc_sdk.types import GroundingResult, Mission
@@ -48,6 +49,27 @@ logger = logging.getLogger(__name__)
 # Upper bound on landmark-ROI inference calls during camera recovery (not target-specific).
 _MAX_TARGET_ROI_LANDMARK_SOURCES = 8
 _CAMERA_TOP_K_ENV = "MARC_CAMERA_TOP_K"
+_SPECIALIST_RESCUE_ENV = "MARC_SPECIALIST_RESCUE_I3B"
+_SPECIALIST_MODEL_PATH_ENV = "MARC_SPECIALIST_MODEL_PATH"
+_SPECIALIST_TARGETS = (
+    "tumbler",
+    "pencilcase",
+    "umbrella",
+    "mug",
+    "sunblock",
+)
+_SPECIALIST_CONFIDENCE = 0.10
+_SPECIALIST_IMAGE_SIZE = 1280
+
+
+def specialist_rescue_enabled(raw: Optional[str] = None) -> bool:
+    """Return whether the opt-in I3B selected-camera rescue is enabled."""
+
+    if raw is None:
+        raw = os.environ.get(_SPECIALIST_RESCUE_ENV)
+    if raw is None:
+        return False
+    return str(raw).strip().lower() in {"1", "true", "yes", "on"}
 
 
 def parse_camera_top_k(raw: Optional[str] = None) -> int:
@@ -83,6 +105,7 @@ class Stage1Timings:
     mug_camera_rescue_ms: float = 0.0
     target_camera_rescue_ms: float = 0.0
     target_roi_rescue_ms: float = 0.0
+    specialist_rescue_ms: float = 0.0
     precise_ms: float = 0.0
     select_target_ms: float = 0.0
     delayed_commit_ms: float = 0.0
@@ -131,6 +154,8 @@ class Stage1RunTrace:
     target_roi_hit_camera_count: int = 0
     target_rescue_calls: int = 0
     used_target_rescue: bool = False
+    specialist_rescue_calls: int = 0
+    used_specialist_rescue: bool = False
     used_preserved_camera_target: bool = False
     preserved_camera_target_count: int = 0
     landmark_rescue_calls: int = 0
@@ -160,6 +185,7 @@ MugRescueVisionFn = Callable[[RGBFrame], DetectionBatch]
 MugCameraRescueVisionFn = Callable[[Sequence[RGBFrame]], Sequence[DetectionBatch]]
 LandmarkRescueVisionFn = Callable[[RGBFrame], DetectionBatch]
 TargetRescueVisionFn = Callable[[RGBFrame], DetectionBatch]
+SpecialistRescueVisionFn = Callable[[RGBFrame], DetectionBatch]
 TargetCameraRescueVisionFn = Callable[[Sequence[RGBFrame]], Sequence[DetectionBatch]]
 TargetRoiRescueVisionFn = Callable[[RGBFrame, Sequence[float]], DetectionBatch]
 
@@ -304,6 +330,7 @@ class Stage1RuntimePipeline:
         mug_camera_rescue_vision: Optional[MugCameraRescueVisionFn] = None,
         landmark_rescue_vision: Optional[LandmarkRescueVisionFn] = None,
         target_rescue_vision: Optional[TargetRescueVisionFn] = None,
+        specialist_rescue_vision: Optional[SpecialistRescueVisionFn] = None,
         target_camera_rescue_vision: Optional[TargetCameraRescueVisionFn] = None,
         target_roi_rescue_vision: Optional[TargetRoiRescueVisionFn] = None,
     ) -> None:
@@ -320,6 +347,8 @@ class Stage1RuntimePipeline:
         self._mug_camera_rescue_vision = mug_camera_rescue_vision
         self._landmark_rescue_vision = landmark_rescue_vision
         self._target_rescue_vision = target_rescue_vision
+        self._specialist_rescue_vision = specialist_rescue_vision
+        self._specialist_detector: Optional[YOLOEVisionDetector] = None
         self._target_camera_rescue_vision = target_camera_rescue_vision
         self._target_roi_rescue_vision = target_roi_rescue_vision
         self.last_trace: Optional[Stage1RunTrace] = None
@@ -381,6 +410,37 @@ class Stage1RuntimePipeline:
         preset = target_rescue_preset(target)
         detector = self._ensure_detector()
         return detector.detect_local_with_preset(frame, preset).to_common()
+
+    def _ensure_specialist_detector(self) -> YOLOEVisionDetector:
+        """Lazily load the closed-set checkpoint without replacing its class head."""
+
+        if self._specialist_detector is not None:
+            return self._specialist_detector
+        raw_path = str(os.environ.get(_SPECIALIST_MODEL_PATH_ENV, "")).strip()
+        if not raw_path:
+            raise RuntimeError(
+                f"{_SPECIALIST_MODEL_PATH_ENV} must name the offline I3B checkpoint"
+            )
+        model_path = Path(raw_path)
+        if not model_path.is_file():
+            raise FileNotFoundError(
+                f"specialist checkpoint not found: {model_path}"
+            )
+        self._specialist_detector = YOLOEVisionDetector(
+            model_path=model_path,
+            prompts=_SPECIALIST_TARGETS,
+            confidence=_SPECIALIST_CONFIDENCE,
+            image_size=_SPECIALIST_IMAGE_SIZE,
+            install_prompts=False,
+        )
+        return self._specialist_detector
+
+    def _run_specialist_rescue(self, frame: RGBFrame) -> DetectionBatch:
+        """Run the frozen five-class checkpoint on one selected-camera frame."""
+
+        if self._specialist_rescue_vision is not None:
+            return self._specialist_rescue_vision(frame)
+        return self._ensure_specialist_detector().detect_precise(frame)
 
     def _run_mug_rescue(self, frame: RGBFrame) -> DetectionBatch:
         """Backward-compatible alias for mug targeted rescue."""
@@ -1173,6 +1233,90 @@ class Stage1RuntimePipeline:
             )
         return combined, added
 
+    def _try_specialist_target_rescue(
+        self,
+        precise_batch: DetectionBatch,
+        precise_frame: RGBFrame,
+        parsed: ParsedCommand,
+        trace: Stage1RunTrace,
+        timings: Stage1Timings,
+    ) -> tuple[DetectionBatch, int]:
+        """Opt-in I3B fallback after the production target rescue misses."""
+
+        desired = normalize_label(parsed.target)
+        if not specialist_rescue_enabled() or desired not in _SPECIALIST_TARGETS:
+            return precise_batch, 0
+        if trace.specialist_rescue_calls > 0:
+            return precise_batch, 0
+        if any(
+            normalize_label(det.label) == desired for det in precise_batch.detections
+        ):
+            return precise_batch, 0
+
+        logger.info(
+            "specialist rescue start camera_id=%s target=%s",
+            precise_batch.camera_id,
+            desired,
+        )
+        trace.specialist_rescue_calls = 1
+        try:
+            started = time.perf_counter()
+            rescue_batch = self._run_specialist_rescue(precise_frame)
+            timings.specialist_rescue_ms += (
+                time.perf_counter() - started
+            ) * 1000.0
+        except Exception as exc:
+            logger.warning(
+                "specialist rescue failed camera_id=%s target=%s reason=%s",
+                precise_batch.camera_id,
+                desired,
+                exc,
+                exc_info=True,
+            )
+            return precise_batch, 0
+
+        try:
+            logger.info(
+                "specialist rescue detail camera=%s target=%s detections=%s",
+                rescue_batch.camera_id,
+                desired,
+                _detection_detail(rescue_batch),
+            )
+            if rescue_batch.camera_id != precise_batch.camera_id:
+                raise ResultBuildError(
+                    "specialist rescue batch camera_id does not match precise batch: "
+                    f"{rescue_batch.camera_id!r} != {precise_batch.camera_id!r}",
+                    which="camera_id",
+                )
+            combined, added = self._append_target_only_from_batch(
+                precise_batch, rescue_batch, desired
+            )
+        except ResultBuildError as exc:
+            logger.warning(
+                "specialist rescue failed camera_id=%s target=%s reason=%s",
+                precise_batch.camera_id,
+                desired,
+                exc,
+            )
+            return precise_batch, 0
+
+        if added:
+            trace.used_specialist_rescue = True
+            logger.info(
+                "target fallback source=specialist camera_id=%s "
+                "target=%s detections_added=%d",
+                precise_batch.camera_id,
+                desired,
+                added,
+            )
+        else:
+            logger.info(
+                "specialist rescue miss camera_id=%s target=%s",
+                precise_batch.camera_id,
+                desired,
+            )
+        return combined, added
+
     @classmethod
     def _merge_batches_by_camera(
         cls,
@@ -1242,6 +1386,7 @@ class Stage1RuntimePipeline:
 
         target_preservation_added = 0
         target_rescue_added = 0
+        specialist_rescue_added = 0
         if selected is None and trace.used_target_roi_rescue:
             precise_batch, target_preservation_added = (
                 self._append_selected_camera_target(
@@ -1267,6 +1412,19 @@ class Stage1RuntimePipeline:
                 timings,
             )
             if target_rescue_added:
+                trace.precise_detection_count = len(precise_batch.detections)
+
+        if selected is None and not target_rescue_added:
+            precise_batch, specialist_rescue_added = (
+                self._try_specialist_target_rescue(
+                    precise_batch,
+                    precise_frame,
+                    parsed,
+                    trace,
+                    timings,
+                )
+            )
+            if specialist_rescue_added:
                 trace.precise_detection_count = len(precise_batch.detections)
 
         logger.info(
@@ -1296,6 +1454,7 @@ class Stage1RuntimePipeline:
         if (
             selected is None
             or target_rescue_added
+            or specialist_rescue_added
             or landmark_added
             or landmark_rescue_added
         ):
@@ -1328,6 +1487,7 @@ class Stage1RuntimePipeline:
         logger.info(
             "select_target label=%s landmark_label=%s pixel=%s score=%s "
             "target_rescue_calls=%d used_target_rescue=%s "
+            "specialist_rescue_calls=%d used_specialist_rescue=%s "
             "mug_rescue_calls=%d used_mug_rescue=%s "
             "landmark_rescue_calls=%d used_landmark_rescue=%s",
             selected.detection.label,
@@ -1336,6 +1496,8 @@ class Stage1RuntimePipeline:
             selected.selection_score,
             trace.target_rescue_calls,
             trace.used_target_rescue,
+            trace.specialist_rescue_calls,
+            trace.used_specialist_rescue,
             trace.mug_rescue_calls,
             trace.used_mug_rescue,
             trace.landmark_rescue_calls,
@@ -1923,7 +2085,7 @@ class Stage1RuntimePipeline:
             "stage1 ok round=%s/%s camera_id=%s target_type=%s "
             "landmark=%s relation=%s target_coord=%s anchor_coord=%s "
             "latency_ms={parser:%.1f, light:%.1f, cam:%.1f, precise:%.1f, "
-            "sel:%.1f, ct:%.1f, builder:%.1f, total:%.1f}",
+            "specialist:%.1f, sel:%.1f, ct:%.1f, builder:%.1f, total:%.1f}",
             trace.round,
             trace.total_rounds,
             None if result is None else result.camera_id,
@@ -1936,6 +2098,7 @@ class Stage1RuntimePipeline:
             trace.timings.lightweight_ms,
             trace.timings.select_camera_ms,
             trace.timings.precise_ms,
+            trace.timings.specialist_rescue_ms,
             trace.timings.select_target_ms,
             trace.timings.ct_ms,
             trace.timings.builder_ms,
