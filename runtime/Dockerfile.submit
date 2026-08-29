@@ -1,0 +1,75 @@
+# MARC 2026 qualifier submission image.
+# Fresh-clone build; runtime must work without internet.
+FROM ros:humble-ros-base
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV YOLO_AUTOINSTALL=false
+ENV YOLO_CONFIG_DIR=/tmp/Ultralytics
+ENV RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+ENV PYTHONPATH=/workspace
+
+# ROS/runtime + vision system dependencies.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3-pip \
+        python3-dev \
+        ca-certificates \
+        curl \
+        git \
+        libgl1 \
+        libglib2.0-0 \
+        ros-humble-tf2-ros \
+        ros-humble-tf2-py \
+        ros-humble-tf2-geometry-msgs \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /tmp/runtime-deps
+COPY runtime/requirements.submit.txt /tmp/runtime-deps/requirements.submit.txt
+
+# Match the package set used by the validated B runtime.
+RUN pip3 install --no-cache-dir --upgrade pip \
+    && pip3 install --no-cache-dir \
+        torch==2.9.1 torchvision==0.24.1 \
+        --index-url https://download.pytorch.org/whl/cu128 \
+    && pip3 install --no-cache-dir \
+        -r /tmp/runtime-deps/requirements.submit.txt \
+    && rm -rf /tmp/runtime-deps /root/.cache/pip
+
+WORKDIR /workspace
+
+# Participant source and SDK.
+COPY marc_sdk /workspace/marc_sdk
+COPY agent /workspace/agent
+
+# Small/local model artifacts used by the validated runtime.
+RUN mkdir -p /workspace/models
+
+COPY models/submission/yoloe-26n-seg.pt \
+     /workspace/models/yoloe-26n-seg.pt
+
+COPY models/submission/yolo26n.pt \
+     /workspace/models/yolo26n.pt
+
+COPY models/submission/yoloe-26n-specialist-i3b-focused-v1.pt \
+     /workspace/models/yoloe-26n-specialist-i3b-focused-v1.pt
+
+# Verify all repository-bundled weights during build.
+RUN echo "1741c1f8da3cea47e2c01829c334a50dc0b9bbd05e685b90a3ce84fae32c8c1b  /workspace/models/yoloe-26n-seg.pt" \
+        | sha256sum -c - \
+    && echo "9b09cc8bf347f0fc8a5f7657480587f25db09b34bf33b0652110fb03a8ad4fef  /workspace/models/yolo26n.pt" \
+        | sha256sum -c - \
+    && echo "0f7bf17f593a73c58af74ec51716ab65d77750cfd686b4405109b269b66db3ee  /workspace/models/yoloe-26n-specialist-i3b-focused-v1.pt" \
+        | sha256sum -c -
+
+# Apple MobileCLIP2-S0.
+# Download is allowed only at Docker build time; runtime uses this baked file.
+ARG MOBILECLIP2_S0_URL=https://huggingface.co/apple/MobileCLIP2-S0/resolve/2ba81a63a97707b25b0f90bcfda38b48b2cbd950/mobileclip2_s0.pt?download=true
+
+RUN curl -L --fail --retry 5 --retry-delay 2 \
+        "${MOBILECLIP2_S0_URL}" \
+        -o /workspace/models/mobileclip2_s0.pt \
+    && echo "bc3bc861baa680df2f9e3dc1aa0acbe5a21af21032df385026dda70c33505aa6  /workspace/models/mobileclip2_s0.pt" \
+        | sha256sum -c -
+
+WORKDIR /workspace
+
+CMD ["python3", "-m", "agent.participant_app"]

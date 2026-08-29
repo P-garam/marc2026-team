@@ -1,0 +1,5 @@
+ultralytics==8.4.115
+open_clip_torch==3.3.0
+git+https://github.com/ultralytics/CLIP.git@488e81a6711eea7346872b46ea928b367da8889d
+numpy==2.2.6
+opencv-python-headless==5.0.0.93

@@ -1,0 +1,42 @@
+services:
+  agent:
+    build:
+      context: .
+      dockerfile: runtime/Dockerfile.submit
+
+    image: marc-sovis-qualifier:local
+
+    # Required for ROS 2 DDS communication with the judging platform.
+    network_mode: host
+
+    environment:
+      # Submission credentials.
+      MARC_TEAM_ID: "${MARC_TEAM_ID:-sovis}"
+      MARC_TOKEN: "${MARC_TOKEN:-5b3e18914baa0ee729f42ff27442b521}"
+
+      # Keep official starter-kit ROS defaults.
+      ROS_DOMAIN_ID: "${ROS_DOMAIN_ID:-0}"
+      RMW_IMPLEMENTATION: "rmw_fastrtps_cpp"
+
+      # Validated B configuration.
+      MARC_SCENE_ATTRIBUTES_R01: "1"
+      MARC_CAMERA_TOP_K: "2"
+      MARC_SCENE_MODEL_PATH: "/workspace/models/mobileclip2_s0.pt"
+      MARC_SCENE_MODEL_NAME: "MobileCLIP2-S0"
+      MARC_SCENE_DEVICE: "0"
+
+      MARC_SPECIALIST_RESCUE_I3B: "1"
+      MARC_SPECIALIST_MODEL_PATH: "/workspace/models/yoloe-26n-specialist-i3b-focused-v1.pt"
+
+      MARC_RELATION_EVIDENCE_GUARD_R01: "1"
+      MARC_TILED_RESCUE_R01: "0"
+
+      MARC_MUG_RESCUE_R01: "1"
+
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]

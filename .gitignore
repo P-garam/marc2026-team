@@ -48,3 +48,9 @@ dist/
 *.egg-info/
 *.egg
 .agents/mcp_config.json
+
+# MARC qualifier submission weights
+!models/submission/
+!models/submission/yoloe-26n-seg.pt
+!models/submission/yolo26n.pt
+!models/submission/yoloe-26n-specialist-i3b-focused-v1.pt
