@@ -1,6 +1,6 @@
 # MARC 2026 qualifier submission image.
 # Fresh-clone build; runtime must work without internet.
-FROM ros:humble-ros-base
+FROM ros:humble-ros-base@sha256:2a7ca548c7f0f87bc6393ee161dea3283e1c6fa280916f8944b1afadde2d26ec
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV YOLO_AUTOINSTALL=false
@@ -68,6 +68,17 @@ RUN curl -L --fail --retry 5 --retry-delay 2 \
         "${MOBILECLIP2_S0_URL}" \
         -o /workspace/models/mobileclip2_s0.pt \
     && echo "bc3bc861baa680df2f9e3dc1aa0acbe5a21af21032df385026dda70c33505aa6  /workspace/models/mobileclip2_s0.pt" \
+        | sha256sum -c -
+
+
+# Ultralytics YOLOE text encoder asset.
+# YOLOE resolves this file beside its checkpoint during prompt embedding.
+# Download is build-time only; MARC judging runtime remains fully offline.
+ARG MOBILECLIP2_B_URL=https://github.com/ultralytics/assets/releases/download/v8.4.0/mobileclip2_b.ts
+RUN curl -L --fail --retry 5 --retry-delay 2 \
+        "${MOBILECLIP2_B_URL}" \
+        -o /workspace/models/mobileclip2_b.ts \
+    && echo "35d7f213e4d75f38514e4656ad3cb91158bd33e3805d8ac349f23b186f66982f  /workspace/models/mobileclip2_b.ts" \
         | sha256sum -c -
 
 WORKDIR /workspace
