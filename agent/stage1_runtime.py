@@ -48,6 +48,11 @@ from agent.vision_detector import (
 )
 from agent.vision_detector.rescue import ROIRescuePreset
 from agent.vision_detector.scene_attributes import SceneAttributeResult
+from agent.vision_detector.tiled_rescue import (
+    TiledRescueConfig,
+    run_tiled_rescue,
+    tiled_rescue_enabled,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -177,6 +182,7 @@ class Stage1Timings:
     target_camera_rescue_ms: float = 0.0
     target_roi_rescue_ms: float = 0.0
     specialist_rescue_ms: float = 0.0
+    tiled_rescue_ms: float = 0.0
     precise_ms: float = 0.0
     select_target_ms: float = 0.0
     scene_attributes_ms: float = 0.0
@@ -233,6 +239,8 @@ class Stage1RunTrace:
     used_target_rescue: bool = False
     specialist_rescue_calls: int = 0
     used_specialist_rescue: bool = False
+    tiled_rescue_calls: int = 0
+    used_tiled_rescue: bool = False
     used_preserved_camera_target: bool = False
     preserved_camera_target_count: int = 0
     landmark_rescue_calls: int = 0
@@ -431,6 +439,7 @@ class Stage1RuntimePipeline:
         self._target_camera_rescue_vision = target_camera_rescue_vision
         self._target_roi_rescue_vision = target_roi_rescue_vision
         self._scene_producer = scene_producer
+        self._cached_tiled_rescue_config: Optional[TiledRescueConfig] = None
         self.last_trace: Optional[Stage1RunTrace] = None
 
     @staticmethod
@@ -1652,6 +1661,142 @@ class Stage1RuntimePipeline:
         )
         return pool[0]
 
+    def _target_evidence_insufficient(
+        self,
+        precise_batch: DetectionBatch,
+        parsed: ParsedCommand,
+        *,
+        selected: Optional[SelectedTarget] = None,
+    ) -> bool:
+        desired = normalize_label(parsed.target)
+        if not desired:
+            return False
+        if not self._batch_has_canonical_target(precise_batch, desired):
+            return True
+        if (
+            relation_evidence_guard_enabled()
+            and parsed.landmark
+            and parsed.relation
+        ):
+            probe = (
+                selected
+                if selected is not None
+                else TargetSelector.select_target(parsed, precise_batch)
+            )
+            if probe is None:
+                return True
+            if not TargetSelector.relation_evidence_accepted(probe, parsed):
+                return True
+        return False
+
+    def _get_tiled_rescue_config(self) -> TiledRescueConfig:
+        if self._cached_tiled_rescue_config is None:
+            self._cached_tiled_rescue_config = TiledRescueConfig.from_env()
+        return self._cached_tiled_rescue_config
+
+    def _should_run_tiled_rescue(
+        self,
+        precise_batch: DetectionBatch,
+        parsed: ParsedCommand,
+        trace: Stage1RunTrace,
+        *,
+        selected: Optional[SelectedTarget] = None,
+    ) -> bool:
+        if not tiled_rescue_enabled():
+            return False
+        desired = normalize_label(parsed.target)
+        if desired not in _SPECIALIST_TARGETS:
+            return False
+        config = self._get_tiled_rescue_config()
+        if trace.tiled_rescue_calls >= config.max_calls:
+            return False
+        try:
+            self._ensure_specialist_detector()
+        except Exception:
+            return False
+        return self._target_evidence_insufficient(
+            precise_batch,
+            parsed,
+            selected=selected,
+        )
+
+    def _try_tiled_rescue(
+        self,
+        precise_batch: DetectionBatch,
+        precise_frame: RGBFrame,
+        parsed: ParsedCommand,
+        trace: Stage1RunTrace,
+        timings: Stage1Timings,
+        *,
+        selected: Optional[SelectedTarget] = None,
+    ) -> tuple[DetectionBatch, int]:
+        desired = normalize_label(parsed.target)
+        if not self._should_run_tiled_rescue(
+            precise_batch, parsed, trace, selected=selected
+        ):
+            return precise_batch, 0
+
+        logger.info(
+            "tiled rescue start camera_id=%s target=%s calls=%d",
+            precise_batch.camera_id,
+            desired,
+            trace.tiled_rescue_calls,
+        )
+        try:
+            t_rescue = time.perf_counter()
+            rescue_batch = run_tiled_rescue(
+                self._ensure_specialist_detector(),
+                precise_frame,
+                parsed.target,
+                self._get_tiled_rescue_config(),
+            )
+            timings.tiled_rescue_ms += (time.perf_counter() - t_rescue) * 1000.0
+            trace.tiled_rescue_calls += 1
+        except Exception as exc:
+            logger.warning(
+                "tiled rescue failed camera_id=%s target=%s reason=%s",
+                precise_batch.camera_id,
+                desired,
+                exc,
+            )
+            return precise_batch, 0
+
+        try:
+            if rescue_batch.camera_id != precise_batch.camera_id:
+                raise ResultBuildError(
+                    "tiled rescue batch camera_id does not match precise batch: "
+                    f"{rescue_batch.camera_id!r} != {precise_batch.camera_id!r}",
+                    which="camera_id",
+                )
+            combined, added = self._append_target_only_from_batch(
+                precise_batch, rescue_batch, desired
+            )
+        except ResultBuildError as exc:
+            logger.warning(
+                "tiled rescue failed camera_id=%s target=%s reason=%s",
+                precise_batch.camera_id,
+                desired,
+                exc,
+            )
+            return precise_batch, 0
+
+        if added:
+            trace.used_tiled_rescue = True
+            logger.info(
+                "target fallback source=tiled_rescue camera_id=%s target=%s "
+                "detections_added=%d",
+                precise_batch.camera_id,
+                desired,
+                added,
+            )
+        else:
+            logger.info(
+                "tiled rescue miss camera_id=%s target=%s",
+                precise_batch.camera_id,
+                desired,
+            )
+        return combined, added
+
     def _evaluate_selected_camera(
         self,
         client: Any,
@@ -1765,6 +1910,21 @@ class Stage1RuntimePipeline:
             or landmark_added
             or landmark_rescue_added
         ):
+            t = time.perf_counter()
+            selected = TargetSelector.select_target(parsed, precise_batch)
+            timings.select_target_ms += (time.perf_counter() - t) * 1000.0
+
+        tiled_added = 0
+        precise_batch, tiled_added = self._try_tiled_rescue(
+            precise_batch,
+            precise_frame,
+            parsed,
+            trace,
+            timings,
+            selected=selected,
+        )
+        if tiled_added:
+            trace.precise_detection_count = len(precise_batch.detections)
             t = time.perf_counter()
             selected = TargetSelector.select_target(parsed, precise_batch)
             timings.select_target_ms += (time.perf_counter() - t) * 1000.0
