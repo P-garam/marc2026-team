@@ -1689,6 +1689,128 @@ class Stage1RuntimePipeline:
                 return True
         return False
 
+    @staticmethod
+    def _batch_without_canonical_target(
+        batch: DetectionBatch,
+        desired_target: str,
+    ) -> DetectionBatch:
+        """Return a copy of ``batch`` with canonical requested-target detections removed."""
+        kept = tuple(
+            det
+            for det in batch.detections
+            if normalize_label(det.label) != desired_target
+        )
+        return DetectionBatch(
+            camera_id=batch.camera_id,
+            image_width=batch.image_width,
+            image_height=batch.image_height,
+            detections=kept,
+            scene_attributes=dict(batch.scene_attributes or {}),
+        )
+
+    def _try_preserved_target_relation_revalidation(
+        self,
+        precise_batch: DetectionBatch,
+        precise_frame: RGBFrame,
+        parsed: ParsedCommand,
+        trace: Stage1RunTrace,
+        timings: Stage1Timings,
+        *,
+        selected: Optional[SelectedTarget],
+        target_preservation_added: int,
+    ) -> tuple[DetectionBatch, Optional[SelectedTarget]]:
+        """One-shot target rescue retry when preserved ROI target fails relation guard.
+
+        Keeps the preserved selection as fallback when the retry misses or still
+        mismatches. Does nothing when the relation guard is OFF.
+        """
+        if target_preservation_added <= 0 or selected is None:
+            return precise_batch, selected
+        if not relation_evidence_guard_enabled():
+            return precise_batch, selected
+        if not parsed.landmark or not parsed.relation:
+            return precise_batch, selected
+        if not self._target_evidence_insufficient(
+            precise_batch,
+            parsed,
+            selected=selected,
+        ):
+            return precise_batch, selected
+
+        desired = normalize_label(parsed.target)
+        if not desired:
+            return precise_batch, selected
+        # Preserve existing one-shot target-rescue bound; do not invent a second budget.
+        if trace.target_rescue_calls > 0:
+            return precise_batch, selected
+
+        logger.info(
+            "preserved target relation revalidation start camera_id=%s target=%s",
+            precise_batch.camera_id,
+            desired,
+        )
+
+        fallback_batch = precise_batch
+        fallback_selected = selected
+        fallback_used_target_rescue = trace.used_target_rescue
+        stripped_batch = self._batch_without_canonical_target(precise_batch, desired)
+
+        try:
+            rescued_batch, added = self._try_targeted_target_rescue(
+                stripped_batch,
+                precise_frame,
+                parsed,
+                trace,
+                timings,
+            )
+        except Exception as exc:
+            logger.info(
+                "preserved target relation revalidation fallback reason=exception "
+                "camera_id=%s target=%s detail=%s",
+                precise_batch.camera_id,
+                desired,
+                exc,
+            )
+            trace.used_target_rescue = fallback_used_target_rescue
+            self._sync_mug_trace_aliases(trace, parsed)
+            return fallback_batch, fallback_selected
+
+        if not added:
+            logger.info(
+                "preserved target relation revalidation fallback reason=rescue_miss "
+                "camera_id=%s target=%s",
+                precise_batch.camera_id,
+                desired,
+            )
+            return fallback_batch, fallback_selected
+
+        t = time.perf_counter()
+        new_selected = TargetSelector.select_target(parsed, rescued_batch)
+        timings.select_target_ms += (time.perf_counter() - t) * 1000.0
+
+        if (
+            new_selected is not None
+            and TargetSelector.relation_evidence_accepted(new_selected, parsed)
+        ):
+            logger.info(
+                "preserved target relation revalidation accepted source=target_rescue "
+                "camera_id=%s target=%s",
+                precise_batch.camera_id,
+                desired,
+            )
+            return rescued_batch, new_selected
+
+        logger.info(
+            "preserved target relation revalidation fallback reason=relation_mismatch "
+            "camera_id=%s target=%s",
+            precise_batch.camera_id,
+            desired,
+        )
+        # Rescue evidence was not adopted; do not advertise used_target_rescue.
+        trace.used_target_rescue = fallback_used_target_rescue
+        self._sync_mug_trace_aliases(trace, parsed)
+        return fallback_batch, fallback_selected
+
     def _get_tiled_rescue_config(self) -> TiledRescueConfig:
         if self._cached_tiled_rescue_config is None:
             self._cached_tiled_rescue_config = TiledRescueConfig.from_env()
@@ -1913,6 +2035,18 @@ class Stage1RuntimePipeline:
             t = time.perf_counter()
             selected = TargetSelector.select_target(parsed, precise_batch)
             timings.select_target_ms += (time.perf_counter() - t) * 1000.0
+
+        precise_batch, selected = self._try_preserved_target_relation_revalidation(
+            precise_batch,
+            precise_frame,
+            parsed,
+            trace,
+            timings,
+            selected=selected,
+            target_preservation_added=target_preservation_added,
+        )
+        if selected is not None:
+            trace.precise_detection_count = len(precise_batch.detections)
 
         tiled_added = 0
         precise_batch, tiled_added = self._try_tiled_rescue(
